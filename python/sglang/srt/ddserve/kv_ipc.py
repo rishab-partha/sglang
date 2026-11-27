@@ -45,6 +45,13 @@ def export_pool(allocator, name):
     logger.info(f"ddserve: exported KV pool of {name}: {len(k)} layers x {tuple(k[0].shape)} -> {path}")
 
 
+# Tokens per staged chunk. The peer GPU is nearly full under load (its denoise server's allocator holds all but
+# ~MBs), so a push must not allocate there: each peer gets fixed staging buffers (one K, one V, one index tensor),
+# allocated once when the peer is opened, and every push streams through them in chunks of this many tokens.
+STAGE_TOKENS = 4096  # 2 x 4096 x (kv heads x head dim) bf16 = 16 MB for Nemotron-8B; arbitrary, safe to change.
+_staging = {}  # peer name -> (k staging, v staging, index staging), all on the peer's device
+
+
 def _peer(name):
     if name not in _peers:
         path = os.path.join(_ipc_dir(), f"{name}.pkl")
@@ -55,7 +62,11 @@ def _peer(name):
         with open(path, "rb") as f:
             h = pickle.load(f)
         _peers[name] = ([fn(*a) for fn, a in h["k"]], [fn(*a) for fn, a in h["v"]])
-        logger.info(f"ddserve: opened KV pool of {name} on {_peers[name][0][0].device}")
+        k0 = _peers[name][0][0]
+        _staging[name] = (torch.empty((STAGE_TOKENS, *k0.shape[1:]), dtype=k0.dtype, device=k0.device),
+                          torch.empty((STAGE_TOKENS, *k0.shape[1:]), dtype=k0.dtype, device=k0.device),
+                          torch.empty(STAGE_TOKENS, dtype=torch.int64, device=k0.device))
+        logger.info(f"ddserve: opened KV pool of {name} on {k0.device} ({STAGE_TOKENS}-token staging buffers)")
     return _peers[name]
 
 
@@ -79,10 +90,19 @@ def push_batch(batch, allocator, req_to_token_pool):
     k, v = _kv_buffers(allocator)
     for peer, (src_parts, dst_slots) in jobs.items():
         pk, pv = _peer(peer)
+        sk, sv, sidx = _staging[peer]
         dev = pk[0].device
-        src = torch.cat(src_parts).to(torch.int64)
-        dst = torch.tensor(dst_slots, dtype=torch.int64, device=dev)
-        for layer in range(len(k)):
-            pk[layer].index_copy_(0, dst, k[layer].index_select(0, src).to(dev, non_blocking=True))
-            pv[layer].index_copy_(0, dst, v[layer].index_select(0, src).to(dev, non_blocking=True))
+        src = torch.cat(src_parts).to(torch.int64)  # on this (phase) server's own device
+        dst = torch.tensor(dst_slots, dtype=torch.int64)  # CPU; copied into the peer's index staging per chunk
+        for lo in range(0, len(dst_slots), STAGE_TOKENS):
+            n = min(STAGE_TOKENS, len(dst_slots) - lo)
+            sidx[:n].copy_(dst[lo:lo + n])
+            src_chunk = src[lo:lo + n]
+            for layer in range(len(k)):
+                # index_select allocates on our device; copy_ into the peer's staging and index_copy_ inside the
+                # peer pool allocate nothing on the peer's device.
+                sk[:n].copy_(k[layer].index_select(0, src_chunk))
+                pk[layer].index_copy_(0, sidx[:n], sk[:n])
+                sv[:n].copy_(v[layer].index_select(0, src_chunk))
+                pv[layer].index_copy_(0, sidx[:n], sv[:n])
         torch.cuda.synchronize(dev)
