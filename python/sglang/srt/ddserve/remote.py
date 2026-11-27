@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from sglang.srt.ddserve import job_trace
 from sglang.srt.ddserve.kv_ipc import export_pool
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ class RemotePhases:
         self.local_prompt_max = int(os.environ.get("DDSERVE_LOCAL_PROMPT_MAX", "0"))
         self.remote_prompt_budget = int(os.environ.get("DDSERVE_REMOTE_PROMPT_BUDGET", "0"))
         self.prompt_tokens_inflight = 0  # scheduler thread only
+        self.trace = job_trace.enabled()
+        self.job_seq = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
                     f"refresh={self.refresh_url} warm={self.warm_url}")
@@ -74,6 +77,10 @@ class RemotePhases:
                    "tokens": list(req.full_untruncated_fill_ids[:end]),
                    "start": start, "slots": row[start:end].tolist(), "kind": kind,
                    "prompt_tokens": len(req.origin_input_ids) if kind == "prompt" else 0}
+            if self.trace:
+                self.job_seq += 1
+                job["id"] = f"{self.name}-{self.job_seq}"
+                job["t_dispatch"] = time.time()
             req.ddserve_pending = True
             self.num_pending += 1
             self.prompt_tokens_inflight += job["prompt_tokens"]
@@ -89,8 +96,13 @@ class RemotePhases:
     def pop_done(self):
         while self._done:
             self.num_pending -= 1
-            req, seed, err, prompt_tokens = self._done.popleft()
-            self.prompt_tokens_inflight -= prompt_tokens
+            req, seed, err, job = self._done.popleft()
+            self.prompt_tokens_inflight -= job["prompt_tokens"]
+            if self.trace and err is None:
+                job_trace.record({"side": "denoise", "id": job["id"], "kind": job["kind"],
+                                  "n_tokens": len(job["tokens"]), "n_slots": len(job["slots"]),
+                                  "batch_n": job.get("batch_n", 1), "t_dispatch": job["t_dispatch"],
+                                  "t_send": job["t_send"], "t_resp": job["t_resp"], "t_pickup": time.time()})
             yield req, seed, err
 
     def _session(self):
@@ -100,8 +112,11 @@ class RemotePhases:
         return s
 
     def _custom_params(self, job):
-        return {"ddserve_peer": self.name, "ddserve_slots": job["slots"], "ddserve_start": job["start"],
-                "ddserve_kind": job["kind"]}
+        cp = {"ddserve_peer": self.name, "ddserve_slots": job["slots"], "ddserve_start": job["start"],
+              "ddserve_kind": job["kind"]}
+        if "id" in job:
+            cp["ddserve_job"] = job["id"]
+        return cp
 
     def _generate(self, url, tokens, custom_params=None):
         sp = {"temperature": 0, "max_new_tokens": 1}
@@ -132,12 +147,14 @@ class RemotePhases:
         else:
             self.stats["errors"] += 1
             logger.error(f"ddserve {job['kind']} job for {req.rid} failed: {err!r}")
-        self._done.append((req, seed, err, job["prompt_tokens"]))
+        self._done.append((req, seed, err, job))
 
     def _run_job(self, req, job):
         t0 = time.perf_counter()
+        job["t_send"] = time.time()
         try:
             out = self._generate(job["url"], job["tokens"], self._custom_params(job))
+            job["t_resp"] = time.time()
             self._finish(req, job, int(out["output_ids"][0]), None, time.perf_counter() - t0)
         except Exception as e:  # noqa: BLE001
             self._finish(req, job, None, e, 0.0)
@@ -147,9 +164,13 @@ class RemotePhases:
         t0 = time.perf_counter()
         sp = [{"temperature": 0, "max_new_tokens": 1, "custom_params": self._custom_params(job)}
               for _, job in items]
+        t_send = time.time()
         try:
             outs = self._post(url, {"input_ids": [job["tokens"] for _, job in items], "sampling_params": sp})
             dt = time.perf_counter() - t0
+            t_resp = time.time()
+            for _, job in items:
+                job.update(t_send=t_send, t_resp=t_resp, batch_n=len(items))
             for (req, job), out in zip(items, outs):
                 self._finish(req, job, int(out["output_ids"][0]), None, dt)
         except Exception as e:  # noqa: BLE001

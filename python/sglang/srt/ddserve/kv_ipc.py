@@ -13,7 +13,9 @@ from collections import defaultdict
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
 
+from sglang.srt.ddserve import job_trace
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.observability.req_time_stats import convert_time_to_realtime
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +64,9 @@ def _peer(name):
 def push_batch(batch, allocator, req_to_token_pool):
     """After a prefill forward on a phase server: copy the requested token ranges of each request's KV
     into the peer pools named in its custom_params. Synchronous (returns once the copies are done)."""
+    t_push0 = time.time()
     jobs = defaultdict(lambda: ([], []))  # peer -> (src slot tensors, dst slot lists)
+    traced = []
     for req in batch.reqs:
         if req is batch.chunked_req:  # middle chunk: KV of the request is not complete yet
             continue
@@ -74,6 +78,8 @@ def push_batch(batch, allocator, req_to_token_pool):
         row = req_to_token_pool.req_to_token[req.kv.req_pool_idx]
         jobs[peer][0].append(row[start:start + len(slots)])
         jobs[peer][1].extend(slots)
+        if "ddserve_job" in cp:
+            traced.append((cp["ddserve_job"], req.time_stats))
     if not jobs:
         return
     k, v = _kv_buffers(allocator)
@@ -86,3 +92,10 @@ def push_batch(batch, allocator, req_to_token_pool):
             pk[layer].index_copy_(0, dst, k[layer].index_select(0, src).to(dev, non_blocking=True))
             pv[layer].index_copy_(0, dst, v[layer].index_select(0, src).to(dev, non_blocking=True))
         torch.cuda.synchronize(dev)
+    if traced and job_trace.enabled():
+        t_push1 = time.time()
+        for job_id, ts in traced:
+            job_trace.record({"side": "phase", "id": job_id, "batch_reqs": len(batch.reqs),
+                              "t_queue": convert_time_to_realtime(ts.wait_queue_entry_time),
+                              "t_fwd": convert_time_to_realtime(ts.forward_entry_time),
+                              "t_push0": t_push0, "t_push1": t_push1})
