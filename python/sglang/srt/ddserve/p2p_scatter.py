@@ -30,6 +30,20 @@ def enable_peer_access(ours: int, peer: int) -> None:
     _peer_access.add((ours, peer))
 
 
+def enable_all_peers(ours: int) -> None:
+    """Enable peer access from our device to every other visible device. Must run BEFORE peer pools are opened
+    from their CUDA IPC handles: an IPC mapping made before peer access is enabled is not guaranteed to become
+    reachable from our device afterwards (d4p smoke: illegal address in _scatter_rows)."""
+    from cuda.bindings import runtime as cudart
+
+    for peer in range(torch.cuda.device_count()):
+        if peer == ours:
+            continue
+        err, can = cudart.cudaDeviceCanAccessPeer(ours, peer)
+        if err == cudart.cudaError_t.cudaSuccess and can:
+            enable_peer_access(ours, peer)
+
+
 @triton.jit
 def _scatter_rows(src_base, dst_base, src_idx, dst_idx, ROW: tl.constexpr, BLOCK: tl.constexpr):
     tok = tl.program_id(0)

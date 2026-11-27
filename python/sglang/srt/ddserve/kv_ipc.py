@@ -147,6 +147,11 @@ def _push_p2p(jobs, k, v):
     from sglang.srt.ddserve.p2p_scatter import PeerScatter
 
     dev = k[0].device
+    if not _scatter:
+        from sglang.srt.ddserve.p2p_scatter import enable_all_peers
+
+        assert not _peers, "peer pools were opened before peer access was enabled"
+        enable_all_peers(dev.index)
     for peer, (src_parts, dst_slots) in jobs.items():
         if peer not in _scatter:
             pk, pv = _peer(peer)
