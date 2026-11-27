@@ -482,9 +482,9 @@ class SchedulerDllmMixin:
     def _process_dllm_batches_hybrid(
         self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
     ) -> ForwardMode:
-        """Peers' prompt jobs never stop arriving, so stock prefill-first would starve this server's own denoising
-        requests until their KV fills the pool and nothing can run. Pick the phase by wall-time share, and fall
-        through to the other phase when the chosen one forms no batch."""
+        """Peers' prompt jobs never stop arriving: under stock prefill-first this server's own denoising requests
+        starve until their KV fills the pool, and a prompt that no longer fits forms no batch, so nothing runs.
+        Fall through to the other phase when the chosen one forms no batch; optionally pick the phase by time share."""
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         mgr = self.dllm_manager
         has_decode = not mgr.decode_disabled and any(
