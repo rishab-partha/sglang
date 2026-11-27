@@ -5,7 +5,7 @@ from array import array
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
 
 from sglang.srt.ddserve import role as ddserve_role
-from sglang.srt.ddserve import denoise_sched, step_log
+from sglang.srt.ddserve import denoise_sched, load_report, step_log
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
@@ -54,6 +54,8 @@ class SchedulerDllmMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
         """Generate a new batch for DLLM scheduling; ddserve denoise servers send prefill-phase work out."""
+        if load_report.ENABLED:
+            load_report.report(self)
         if ddserve_role() != "denoise":
             return self._get_new_batch_dllm_local(running_batch)
         if self.ddserve is None:
