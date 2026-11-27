@@ -10,6 +10,7 @@ denoise steps (shortest-remaining-processing-time), so short requests are not st
   remaining steps  R = max(1, s - steps already spent on the open block) + (b - 1) * s
   first block      R = max(1, s - steps spent)  (only the open block counts, so TTFT is not penalised)
   score            R - DDSERVE_DENOISE_AGING * passes skipped   (aging: nothing starves)
+  bound            DDSERVE_DENOISE_MAX_SKIP > 0: anything skipped that many passes in a row runs next pass
 
 A request left out of a pass keeps its partial block, exactly as when the staging budget truncates a batch.
 """
@@ -19,6 +20,9 @@ import os
 POLICY = os.environ.get("DDSERVE_DENOISE_POLICY") or None
 CAP = int(os.environ.get("DDSERVE_DENOISE_CAP", "32"))
 AGING = float(os.environ.get("DDSERVE_DENOISE_AGING", "1.0"))
+# Hard starvation bound: a request left out of MAX_SKIP consecutive passes is always included next pass
+# (0 = off). Bounds the extra delay per block at MAX_SKIP steps, independent of the SRPT scores.
+MAX_SKIP = int(os.environ.get("DDSERVE_DENOISE_MAX_SKIP", "0"))
 EMA = 0.02  # Arbitrary smoothing of the server-wide means.
 
 
@@ -50,8 +54,15 @@ class DenoiseScheduler:
             for r in reqs:
                 r.dllm_skipped = 0
             return reqs
-        ranked = sorted(reqs, key=lambda r: self.remaining_steps(r) - AGING * r.dllm_skipped)
-        chosen, rest = ranked[:CAP], ranked[CAP:]
+        if MAX_SKIP:
+            starved = sorted((r for r in reqs if r.dllm_skipped >= MAX_SKIP), key=lambda r: -r.dllm_skipped)[:CAP]
+        else:
+            starved = []
+        taken = set(map(id, starved))
+        ranked = sorted((r for r in reqs if id(r) not in taken),
+                        key=lambda r: self.remaining_steps(r) - AGING * r.dllm_skipped)
+        chosen = starved + ranked[: CAP - len(starved)]
+        rest = ranked[CAP - len(starved):]
         for r in chosen:
             r.dllm_skipped = 0
         for r in rest:
