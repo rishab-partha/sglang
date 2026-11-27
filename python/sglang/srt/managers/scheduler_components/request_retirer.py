@@ -93,16 +93,34 @@ class RequestRetirer:
                 )
             # No-op once the group retired; member rows are not freed here.
             self.beam_coordinator.retire_group(req)
-        if checkpoint and req.is_dllm() and req.dllm_config.requires_separate_context_encoding:
-            # KV past dllm_block_offset is the open or last-resolved block, computed with
-            # bidirectional attention; only the causal context below it may enter the tree.
-            req.kv.truncate_committed(req.dllm_block_offset)
+        if (
+            checkpoint
+            and req.kv.holds_kv
+            and req.is_dllm()
+            and req.dllm_config.requires_separate_context_encoding
+        ):
+            self._drop_dllm_open_block(req)
         discard_kv_cache_backup(req, self.tree_cache)
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+
+    def _drop_dllm_open_block(self, req: Req) -> None:
+        """KV past dllm_block_offset is the open or last-resolved block, computed with bidirectional attention;
+        only the causal context below it may enter the tree. Free those slots and shrink the row to the context
+        (as SchedulerDllmMixin._stash_dllm_context does), so allocated == committed when release_kv_cache runs."""
+        context_len = min(req.dllm_block_offset, req.kv.kv_committed_len)
+        allocated_len = req.kv.kv_allocated_len
+        if allocated_len <= context_len:
+            return
+        allocator = self.tree_cache.token_to_kv_pool_allocator
+        free_start = -(-context_len // allocator.page_size) * allocator.page_size
+        if free_start < allocated_len:
+            slots = self.tree_cache.req_to_token_pool.req_to_token[req.kv.req_pool_idx, free_start:allocated_len]
+            allocator.free_segment(slots, start_pos=free_start)
+        req.kv.set_row_len(context_len)
 
     def retract(self, req: Req, *, offload_kv: bool) -> bool:
         """Release a retracted request's memory uncheckpointed; return whether it can resume."""
