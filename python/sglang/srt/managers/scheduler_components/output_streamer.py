@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from sglang.srt.ddserve import channel as ddserve_channel
-from sglang.srt.ddserve import role as ddserve_role
 import logging
 import time
 from array import array
@@ -20,6 +18,8 @@ from typing import (
 import torch
 import zmq
 
+from sglang.srt.ddserve import channel as ddserve_channel
+from sglang.srt.ddserve import role as ddserve_role
 from sglang.srt.beam_search.output import (
     beam_completion_tokens,
     pack_beam_search_output,

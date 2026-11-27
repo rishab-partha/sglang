@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from sglang.srt.ddserve import channel as ddserve_channel
-from sglang.srt.ddserve import role as ddserve_role
 import logging
 import pickle
 from dataclasses import dataclass
@@ -19,6 +17,8 @@ import torch
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
 
+from sglang.srt.ddserve import channel as ddserve_channel
+from sglang.srt.ddserve import role as ddserve_role
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
@@ -166,6 +166,7 @@ class SchedulerRequestReceiver:
                         break
                     recv_reqs.append(recv_rpc)
 
+                # Drained on the receiving rank only; other TP ranks get the jobs from the broadcast below.
                 if ddserve_channel.ENABLED and ddserve_role() in ("phase", "hybrid"):
                     recv_reqs.extend(ddserve_channel.inbox().drain())
             else:
