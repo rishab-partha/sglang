@@ -6089,7 +6089,9 @@ class Scheduler(
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
-            if empty_cache:
+            # ddserve phase/hybrid servers keep their allocator cache: it holds the private pool they reserved on
+            # peer GPUs for KV pushes (kv_ipc._warm_peer), which a full peer could not give back.
+            if empty_cache and os.environ.get("DDSERVE_ROLE") not in ("phase", "hybrid"):
                 current_platform.empty_cache()
             # Per-DP-group leader logs once: ranks within a DP group are
             # state-synchronous, but DP groups may diverge.
