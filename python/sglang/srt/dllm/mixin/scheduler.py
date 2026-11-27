@@ -72,7 +72,7 @@ class SchedulerDllmMixin:
         self._ddserve_dispatch_remote(running_batch)
         # Prompts kept local (D5/D6: short or over the remote budget) need the same KV admission control.
         self.dllm_manager.prefill_filter = self._ddserve_admission_filter(
-            route=lambda req: not self.ddserve.is_remote(req)
+            route=lambda req: not self.ddserve.is_remote(req), reclaimable=self.tree_cache.evictable_size()
         )
         try:
             return self._get_new_batch_dllm_local(running_batch)
@@ -96,7 +96,10 @@ class SchedulerDllmMixin:
 
     def _ddserve_dispatch_remote(self: Scheduler, running_batch: ScheduleBatch) -> None:
         mgr = self.dllm_manager
-        mgr.prefill_filter, mgr.decode_disabled = self._ddserve_admission_filter(route=self.ddserve.is_remote), True
+        mgr.prefill_filter = self._ddserve_admission_filter(
+            route=self.ddserve.is_remote, reclaimable=self.tree_cache.evictable_size()
+        )
+        mgr.decode_disabled = True
         try:
             batch = self._get_new_batch_dllm_local(running_batch)
         finally:
