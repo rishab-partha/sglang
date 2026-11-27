@@ -21,6 +21,18 @@ from sglang.srt.ddserve.kv_ipc import export_pool
 
 logger = logging.getLogger(__name__)
 
+# Channel jobs without a reply after TIMEOUT_S fail (the client gets an error, not a hang). Their KV slots are
+# quarantined, not freed, until the late reply arrives or QUARANTINE_S passes, so a slow-but-alive phase server can
+# never push into slots another request owns. Arbitrary: a LongBench prompt waits ~10 s at p90 under saturation.
+CHANNEL_TIMEOUT_S = float(os.environ.get("DDSERVE_CHANNEL_TIMEOUT_S", "120"))
+CHANNEL_QUARANTINE_S = float(os.environ.get("DDSERVE_CHANNEL_QUARANTINE_S", "600"))
+
+
+class ChannelTimeout(RuntimeError):
+    def __init__(self, job_id):
+        super().__init__(f"no reply from the phase server within {CHANNEL_TIMEOUT_S:.0f} s (job {job_id})")
+        self.job_id = job_id
+
 
 class RemotePhases:
     def __init__(self, *, allocator, req_to_token_pool):
@@ -51,6 +63,8 @@ class RemotePhases:
         self.phase_name = {self.prompt_url: os.environ.get("DDSERVE_PROMPT_NAME"),
                            self.refresh_url: os.environ.get("DDSERVE_REFRESH_NAME")}
         self.inflight = {}  # job id -> (req, job); scheduler thread only
+        self.quarantine = {}  # timed-out job id -> (req, release deadline); counted in num_pending until released
+        self._released = []  # quarantined reqs whose KV may now be freed (collected by the scheduler)
         self.chan = channel.DenoiseChannel(self.name) if channel.ENABLED else None
         if self.chan is not None:
             for url, nm in self.phase_name.items():
@@ -112,6 +126,9 @@ class RemotePhases:
             "start": job["start"], "kind": job["kind"]})
 
     def _on_channel_result(self, job_id, seed, err):
+        if job_id in self.quarantine:  # the late push has landed; the slots are safe to free now
+            self._release_quarantined(job_id, "late reply")
+            return
         entry = self.inflight.pop(job_id, None)
         if entry is None:  # duplicate reply
             return
@@ -124,6 +141,7 @@ class RemotePhases:
         if self.chan is not None:
             for job_id, seed, err in self.chan.drain():
                 self._on_channel_result(job_id, seed, err)
+            self._expire_channel_jobs(time.time())
         while self._done:
             self.num_pending -= 1
             req, seed, err, job = self._done.popleft()
@@ -134,6 +152,32 @@ class RemotePhases:
                                   "batch_n": job.get("batch_n", 1), "t_dispatch": job["t_dispatch"],
                                   "t_send": job["t_send"], "t_resp": job["t_resp"], "t_pickup": time.time()})
             yield req, seed, err
+
+    def _expire_channel_jobs(self, now):
+        for job_id, (req, job) in list(self.inflight.items()):  # insertion order = send order
+            if now - job["t_send"] < CHANNEL_TIMEOUT_S:
+                break
+            del self.inflight[job_id]
+            logger.error(f"ddserve channel timeout job={job_id} rid={req.rid}: aborting, KV quarantined")
+            self._finish(req, job, None, ChannelTimeout(job_id), 0.0)
+        for job_id, (_, deadline) in list(self.quarantine.items()):
+            if now >= deadline:
+                self._release_quarantined(job_id, "deadline")
+
+    def quarantine_req(self, job_id, req):
+        """Called by the scheduler after aborting a timed-out request without freeing its KV."""
+        self.quarantine[job_id] = (req, time.time() + CHANNEL_QUARANTINE_S)
+        self.num_pending += 1  # keeps the scheduler's idle / leak check from firing on the held slots
+
+    def _release_quarantined(self, job_id, why):
+        req, _ = self.quarantine.pop(job_id)
+        self.num_pending -= 1
+        self._released.append(req)
+        logger.warning(f"ddserve channel job={job_id} rid={req.rid}: quarantined KV released after {why}")
+
+    def take_released(self):
+        out, self._released = self._released, []
+        return out
 
     def _session(self):
         s = getattr(self._local, "session", None)

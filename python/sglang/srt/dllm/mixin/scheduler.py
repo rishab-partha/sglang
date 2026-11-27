@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
 
 from sglang.srt.ddserve import role as ddserve_role
 from sglang.srt.ddserve import denoise_sched, step_log
+from sglang.srt.ddserve.remote import ChannelTimeout
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
@@ -120,6 +121,13 @@ class SchedulerDllmMixin:
     def _ddserve_collect_done(self: Scheduler) -> None:
         for req, seed, err in self.ddserve.pop_done():
             req.ddserve_pending = False
+            if isinstance(err, ChannelTimeout):
+                # Abort for the client now, but hold the KV row: a late push may still land in its slots.
+                self.dllm_manager.take(lambda r, failed=req: r is failed)
+                req.finish_outside_step(FINISH_ABORT(f"ddserve remote phase failed: {err!r}"))
+                self.output_streamer.stream_output([req], False)
+                self.ddserve.quarantine_req(err.job_id, req)
+                continue
             if err is not None:
                 self.dllm_manager.take(lambda r, failed=req: r is failed)
                 req.finish_outside_step(FINISH_ABORT(f"ddserve remote phase failed: {err!r}"))
@@ -130,6 +138,8 @@ class SchedulerDllmMixin:
             req.dllm_algo_state = {"seed": seed, "started": False, "steps": 0}
             self.finish_dllm_forward(req)
             self.dllm_manager.staging_queue.append(req)
+        for req in self.ddserve.take_released():
+            self._finish_dllm_request_if_needed(req)  # finished (aborted): releases the held KV row
 
     def _get_new_batch_dllm_local(
         self: Scheduler, running_batch: ScheduleBatch
