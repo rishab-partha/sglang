@@ -30,6 +30,7 @@ class ReqDllmMixin:
         self.dllm_block_hist = []  # steps each resolved block needed (step-aware denoise scheduling)
         self.dllm_skipped = 0  # consecutive scheduling passes this request was left out of
         self.dllm_sticky = False  # starved: runs every pass until its open block resolves (MAX_SKIP bound)
+        self.dllm_block_skipped = 0  # passes skipped during the current open block (sticky bound)
         self.reset_dllm_progress()
 
     def reset_dllm_progress(self: Req):

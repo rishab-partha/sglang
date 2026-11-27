@@ -16,14 +16,19 @@ denoise steps (shortest-remaining-processing-time), so short requests are not st
 A request left out of a pass keeps its partial block, exactly as when the staging budget truncates a batch.
 """
 
+import logging
 import os
+import time
+
+logger = logging.getLogger(__name__)
 
 POLICY = os.environ.get("DDSERVE_DENOISE_POLICY") or None
 CAP = int(os.environ.get("DDSERVE_DENOISE_CAP", "32"))
 AGING = float(os.environ.get("DDSERVE_DENOISE_AGING", "1.0"))
-# Sticky starvation bound (0 = off): a request left out of MAX_SKIP consecutive passes becomes sticky and runs
-# in every pass until its open block resolves. A block needing s steps then takes at most MAX_SKIP + s passes
-# (per-block slowdown <= (MAX_SKIP + s) / s), independent of the SRPT scores.
+# Sticky starvation bound (0 = off): a request left out of MAX_SKIP passes during its open block (counted per
+# block, not consecutively) becomes sticky and runs in every pass until that block resolves. A block needing s
+# steps then takes at most MAX_SKIP + s passes, independent of the SRPT scores -- as long as at most CAP
+# requests are sticky at once; beyond that the sticky ones share the cap (logged as sticky overflow).
 MAX_SKIP = int(os.environ.get("DDSERVE_DENOISE_MAX_SKIP", "0"))
 EMA = 0.02  # Arbitrary smoothing of the server-wide means.
 
@@ -33,10 +38,14 @@ class DenoiseScheduler:
         self.block = block_size
         self.mean_steps = 15.0  # Overwritten within a few blocks; picked from the middle of the measured range.
         self.mean_blocks = 8.0
+        self.passes = 0
+        self.overflow_passes = 0  # passes with more than CAP sticky requests (the bound no longer holds)
+        self._last_log = time.time()
 
     def observe_block(self, req, steps: int) -> None:
         req.dllm_block_hist.append(steps)
         req.dllm_sticky = False
+        req.dllm_block_skipped = 0
         self.mean_steps += EMA * (steps - self.mean_steps)
 
     def observe_finish(self, req) -> None:
@@ -59,9 +68,16 @@ class DenoiseScheduler:
             return reqs
         if MAX_SKIP:
             for r in reqs:
-                if r.dllm_skipped >= MAX_SKIP:
+                if r.dllm_block_skipped >= MAX_SKIP:
                     r.dllm_sticky = True
-            starved = sorted((r for r in reqs if r.dllm_sticky), key=lambda r: -r.dllm_skipped)[:CAP]
+            sticky = sorted((r for r in reqs if r.dllm_sticky), key=lambda r: -r.dllm_block_skipped)
+            self.passes += 1
+            if len(sticky) > CAP:
+                self.overflow_passes += 1
+            if time.time() - self._last_log > 60 and self.overflow_passes:
+                logger.info(f"ddserve srpt: sticky overflow in {self.overflow_passes}/{self.passes} capped passes")
+                self._last_log = time.time()
+            starved = sticky[:CAP]
         else:
             starved = []
         taken = set(map(id, starved))
@@ -73,4 +89,5 @@ class DenoiseScheduler:
             r.dllm_skipped = 0
         for r in rest:
             r.dllm_skipped += 1
+            r.dllm_block_skipped += 1
         return chosen
