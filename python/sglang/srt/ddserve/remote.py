@@ -43,6 +43,9 @@ class RemotePhases:
         self.batch_kinds = set(os.environ.get("DDSERVE_BATCH_KINDS", "prompt,refresh").split(","))
         self.local_prompt_max = int(os.environ.get("DDSERVE_LOCAL_PROMPT_MAX", "0"))
         self.remote_prompt_budget = int(os.environ.get("DDSERVE_REMOTE_PROMPT_BUDGET", "0"))
+        # Workload-aware size gate: prompts longer than this always prefill locally (0 = no upper bound), so a
+        # long-context workload keeps its prefill on the denoise GPUs instead of queueing on one prompt server.
+        self.remote_prompt_max = int(os.environ.get("DDSERVE_REMOTE_PROMPT_MAX", "0"))
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
@@ -55,6 +58,8 @@ class RemotePhases:
             return None
         n = len(req.origin_input_ids)
         if n < self.local_prompt_max:
+            return None
+        if self.remote_prompt_max and n > self.remote_prompt_max:
             return None
         if self.remote_prompt_budget and self.prompt_tokens_inflight + n > self.remote_prompt_budget:
             return None  # prompt server backlog is full: overflow to the local GPU
