@@ -50,6 +50,8 @@ def export_pool(allocator, name):
 # allocated once when the peer is opened, and every push streams through them in chunks of this many tokens.
 STAGE_TOKENS = 4096  # 2 x 4096 x (kv heads x head dim) bf16 = 16 MB for Nemotron-8B; arbitrary, safe to change.
 _staging = {}  # peer name -> (k staging, v staging, index staging), all on the peer's device
+P2P = os.environ.get("DDSERVE_P2P") == "1"  # B-v2: scatter from our GPU into the peer pool (p2p_scatter.py)
+_scatter = {}  # peer name -> PeerScatter
 
 
 def _peer(name):
@@ -88,6 +90,13 @@ def push_batch(batch, allocator, req_to_token_pool):
     if not jobs:
         return
     k, v = _kv_buffers(allocator)
+    if P2P:
+        _push_p2p(jobs, k, v)
+    else:
+        _push_staged(jobs, k, v)
+
+
+def _push_staged(jobs, k, v):
     for peer, (src_parts, dst_slots) in jobs.items():
         pk, pv = _peer(peer)
         sk, sv, sidx = _staging[peer]
@@ -106,3 +115,17 @@ def push_batch(batch, allocator, req_to_token_pool):
                 sv[:n].copy_(v[layer].index_select(0, src_chunk))
                 pv[layer].index_copy_(0, sidx[:n], sv[:n])
         torch.cuda.synchronize(dev)
+
+
+def _push_p2p(jobs, k, v):
+    from sglang.srt.ddserve.p2p_scatter import PeerScatter
+
+    dev = k[0].device
+    for peer, (src_parts, dst_slots) in jobs.items():
+        if peer not in _scatter:
+            pk, pv = _peer(peer)
+            _scatter[peer] = PeerScatter(k, v, pk, pv)
+        src = torch.cat(src_parts).to(torch.int64)
+        dst = torch.tensor(dst_slots, dtype=torch.int64).to(dev, non_blocking=True)
+        _scatter[peer].push(src, dst)
+    torch.cuda.current_stream(dev).synchronize()  # only our own stream: nothing was queued on the peer GPU
