@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sglang.srt.ddserve import channel as ddserve_channel
+from sglang.srt.ddserve import role as ddserve_role
 import logging
 import pickle
 from dataclasses import dataclass
@@ -163,6 +165,9 @@ class SchedulerRequestReceiver:
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_rpc)
+
+                if ddserve_channel.ENABLED and ddserve_role() == "phase":
+                    recv_reqs.extend(ddserve_channel.inbox().drain())
             else:
                 recv_reqs = None
         else:

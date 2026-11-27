@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from sglang.srt.ddserve import job_trace
+from sglang.srt.ddserve import channel, job_trace
 from sglang.srt.ddserve.kv_ipc import export_pool
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,15 @@ class RemotePhases:
         self.prompt_tokens_inflight = 0  # scheduler thread only
         self.trace = job_trace.enabled()
         self.job_seq = 0  # scheduler thread only
+        # B-v1 direct channel (DDSERVE_CHANNEL=zmq): jobs go to phase servers by name over ZMQ, not HTTP.
+        self.phase_name = {self.prompt_url: os.environ.get("DDSERVE_PROMPT_NAME"),
+                           self.refresh_url: os.environ.get("DDSERVE_REFRESH_NAME")}
+        self.inflight = {}  # job id -> (req, job); scheduler thread only
+        self.chan = channel.DenoiseChannel(self.name) if channel.ENABLED else None
+        if self.chan is not None:
+            for url, nm in self.phase_name.items():
+                if url is not None and nm is None:
+                    raise RuntimeError(f"DDSERVE_CHANNEL=zmq needs DDSERVE_PROMPT_NAME / DDSERVE_REFRESH_NAME for {url}")
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
                     f"refresh={self.refresh_url} warm={self.warm_url}")
@@ -77,14 +86,16 @@ class RemotePhases:
                    "tokens": list(req.full_untruncated_fill_ids[:end]),
                    "start": start, "slots": row[start:end].tolist(), "kind": kind,
                    "prompt_tokens": len(req.origin_input_ids) if kind == "prompt" else 0}
-            if self.trace:
+            if self.trace or self.chan is not None:
                 self.job_seq += 1
                 job["id"] = f"{self.name}-{self.job_seq}"
                 job["t_dispatch"] = time.time()
             req.ddserve_pending = True
             self.num_pending += 1
             self.prompt_tokens_inflight += job["prompt_tokens"]
-            if self.batch_dispatch and kind in self.batch_kinds:
+            if self.chan is not None:
+                self._send_channel(req, job)
+            elif self.batch_dispatch and kind in self.batch_kinds:
                 groups.setdefault(job["url"], []).append((req, job))
             else:
                 self._pool.submit(self._run_job, req, job)
@@ -93,7 +104,26 @@ class RemotePhases:
         for url, items in groups.items():
             self._pool.submit(self._run_batch, url, items)
 
+    def _send_channel(self, req, job):
+        self.inflight[job["id"]] = (req, job)
+        job["t_send"] = time.time()
+        self.chan.send(self.phase_name[job["url"]], {
+            "id": job["id"], "peer": self.name, "tokens": job["tokens"], "slots": job["slots"],
+            "start": job["start"], "kind": job["kind"]})
+
+    def _on_channel_result(self, job_id, seed, err):
+        entry = self.inflight.pop(job_id, None)
+        if entry is None:  # duplicate reply
+            return
+        req, job = entry
+        job["t_resp"] = time.time()
+        self._finish(req, job, seed, None if err is None else RuntimeError(err),
+                     job["t_resp"] - job["t_send"])
+
     def pop_done(self):
+        if self.chan is not None:
+            for job_id, seed, err in self.chan.drain():
+                self._on_channel_result(job_id, seed, err)
         while self._done:
             self.num_pending -= 1
             req, seed, err, job = self._done.popleft()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sglang.srt.ddserve import channel as ddserve_channel
+from sglang.srt.ddserve import role as ddserve_role
 import logging
 import time
 from array import array
@@ -236,6 +238,8 @@ class SchedulerOutputStreamer:
         skip_req: Optional[Req] = None,
     ):
         """Stream the output to detokenizer."""
+        if ddserve_channel.ENABLED and ddserve_role() == "phase":
+            reqs = self._ddserve_reply_jobs(reqs)
         if self.defer_outputs:
             # The scheduler releases held requests after their work completes.
             reqs = [req for req in reqs if not req.defer_output]
@@ -248,6 +252,17 @@ class SchedulerOutputStreamer:
             self._trigger_crash_for_tests(
                 envs.SGLANG_TEST_CRASH_AFTER_STREAM_OUTPUTS.get()
             )
+
+    @staticmethod
+    def _ddserve_reply_jobs(reqs: List[Req]) -> List[Req]:
+        """ddserve channel jobs answer on their peer's socket, never through the detokenizer."""
+        rest = []
+        for req in reqs:
+            if not ddserve_channel.is_job(req):
+                rest.append(req)
+            elif req.finished():  # a 1-token job finishes in its prefill pass; the peer ignores duplicates
+                ddserve_channel.inbox().reply(req)
+        return rest
 
     def _trigger_crash_for_tests(self, crash_threshold: int):
         # Crash trigger: crash after stream_output is called N times
