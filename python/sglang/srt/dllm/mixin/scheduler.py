@@ -510,7 +510,9 @@ class SchedulerDllmMixin:
                 )
             if adder.can_run_list:
                 self.ddserve_share.start(kind)
-                return ForwardMode.EXTEND if kind == "prefill" else ForwardMode.DLLM_EXTEND
+                if kind == "decode" or not self.dllm_config.requires_separate_context_encoding:
+                    return ForwardMode.DLLM_EXTEND
+                return ForwardMode.EXTEND
             # A prompt that does not fit marks the batch full; a denoise block may still fit.
             running_batch.batch_is_full = False
         return ForwardMode.DLLM_EXTEND

@@ -14,7 +14,9 @@ from typing import Optional
 
 PREFILL_SHARE = float(os.environ["DDSERVE_HYBRID_PREFILL_SHARE"]) if os.environ.get("DDSERVE_HYBRID_PREFILL_SHARE") else None
 HALF_LIFE_S = float(os.environ.get("DDSERVE_HYBRID_SHARE_HALF_LIFE_S", "2.0"))
-MAX_CHARGE_S = 1.0  # idle gaps between passes are not charged beyond this (arbitrary cap)
+# Time between two pass formations is charged to the earlier pass, idle gaps included (capped; arbitrary), so the
+# measured prompt share is biased upward after a prompt pass followed by idle.
+MAX_CHARGE_S = 1.0
 
 
 class HybridShare:
