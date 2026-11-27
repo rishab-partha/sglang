@@ -184,6 +184,8 @@ class SchedulerDllmMixin:
             if result.dllm_algo_state is not None:
                 for req, state in zip(batch.reqs, result.dllm_algo_state):
                     req.dllm_algo_state = state
+            if ddserve_role() == "hybrid":
+                self._ddserve_finish_prompt_jobs(batch)
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -298,6 +300,29 @@ class SchedulerDllmMixin:
             can_run_cuda_graph=result.can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
         )
+
+    def _ddserve_finish_prompt_jobs(self: Scheduler, batch: ScheduleBatch) -> None:
+        """Hybrid role (P|C|C GPU0): a request carrying ddserve_peer is another denoise server's prompt job.
+        Its causal pass just ran; push the KV into the peer pool, return the seed as the only output token and
+        retire it without denoising. Every other request in the batch is this server's own and continues."""
+        jobs = [
+            r
+            for r in batch.reqs
+            if (r.sampling_params.custom_params or {}).get("ddserve_peer") and r is not batch.chunked_req
+        ]
+        if not jobs:
+            return
+        from sglang.srt.ddserve.kv_ipc import push_batch
+
+        push_batch(batch, self.token_to_kv_pool_allocator, self.req_to_token_pool)
+        for req in jobs:
+            req.output_ids.append(int(req.dllm_algo_state["seed"]))
+            req.dllm_algo_state = None
+            req.update_finish_state(new_accepted_len=1)
+            if not req.finished():
+                req.finish_outside_step(FINISH_LENGTH(length=1))
+            self._finish_dllm_request_if_needed(req)
+        self.output_streamer.stream_output(jobs, False)
 
     def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
         if (

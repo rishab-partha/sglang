@@ -13,6 +13,10 @@ same CUDA_VISIBLE_DEVICES list and pick their GPU with --base-gpu-id, so CUDA IP
       DDSERVE_WARM_URL     also send each prompt here (no KV push) so a separate refresh server has the
                            prompt in its prefix cache before the first refresh
 
+  DDSERVE_ROLE=hybrid    a NemotronFastDiffuser server that serves its own requests colocated AND acts as a
+                         prompt server for denoise servers: a request with ddserve_peer custom_params runs only
+                         its causal prompt pass, pushes the KV, returns the seed and is retired (P|C|C GPU0)
+
   DDSERVE_ROLE=phase     an AR-mode SGLang server (causal prefill, radix prefix cache on). A request whose
                          sampling_params.custom_params carry ddserve_peer / ddserve_slots / ddserve_start
                          gets the KV of tokens [start, start + len(slots)) copied into that peer's KV pool
