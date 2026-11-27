@@ -309,7 +309,8 @@ class SchedulerDllmMixin:
         if req.finished():
             self.request_retirer.release(
                 req,
-                checkpoint=not self.dllm_config.requires_separate_context_encoding,
+                checkpoint=not self.dllm_config.requires_separate_context_encoding
+                or not self.disable_radix_cache,
             )
             req.time_stats.set_completion_time()
 
