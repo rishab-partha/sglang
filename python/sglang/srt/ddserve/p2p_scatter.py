@@ -11,6 +11,8 @@ Kernel: grid (tokens, layers x {K, V}); each program copies one [kv_heads * head
 separate tensors, so the kernel takes int64 tables of their base addresses.
 """
 
+import ctypes
+
 import torch
 import triton
 import triton.language as tl
@@ -44,6 +46,33 @@ def enable_all_peers(ours: int) -> None:
             enable_peer_access(ours, peer)
 
 
+_ipc_open = {}  # (our device, handle bytes) -> base address of that IPC block mapped in OUR device's context
+
+
+def ipc_address_on_device(rebuild_args, ours: int) -> int:
+    """Address of a peer tensor (from its reduce_tensor rebuild args) that kernels on device `ours` may access.
+
+    torch's rebuild_cuda_tensor opens the IPC handle under the PEER's device, and a mapping opened in another
+    device's context is not reachable from our kernels even with peer access on (IPC test take 2: illegal
+    address). So the handle is opened again here under our own device with cudaIpcMemLazyEnablePeerAccess
+    (a handle may be opened once per context). Layers that share an allocation block share one mapping."""
+    from cuda.bindings import runtime as cudart
+
+    (_, _, _, tensor_offset, _, dtype, _, handle, _, storage_offset_bytes, *_rest) = rebuild_args
+    key = (ours, bytes(handle))
+    if len(key[1]) != 64:  # cudaIpcMemHandle_t; other lengths mean expandable-segment handles, unsupported here
+        raise RuntimeError(f"unexpected CUDA IPC handle length {len(key[1])} (expandable segments on?)")
+    if key not in _ipc_open:
+        h = cudart.cudaIpcMemHandle_t()  # opaque 64-byte struct; cuda.bindings exposes only its address
+        ctypes.memmove(h.getPtr(), key[1], 64)
+        with torch.cuda.device(ours):
+            err, ptr = cudart.cudaIpcOpenMemHandle(h, cudart.cudaIpcMemLazyEnablePeerAccess)
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"cudaIpcOpenMemHandle on device {ours} failed: {err}")
+        _ipc_open[key] = int(ptr)
+    return _ipc_open[key] + storage_offset_bytes + tensor_offset * torch.empty((), dtype=dtype).element_size()
+
+
 @triton.jit
 def _scatter_rows(src_base, dst_base, src_idx, dst_idx, ROW: tl.constexpr, BLOCK: tl.constexpr):
     tok = tl.program_id(0)
@@ -61,16 +90,17 @@ def _scatter_rows(src_base, dst_base, src_idx, dst_idx, ROW: tl.constexpr, BLOCK
 class PeerScatter:
     """Address tables for one (our pool, peer pool) pair, built once."""
 
-    def __init__(self, src_k, src_v, dst_k, dst_v):
+    def __init__(self, src_k, src_v, dst_k_addrs, dst_v_addrs, dst_row: int):
+        """dst_*_addrs: peer pool layer addresses valid on OUR device (ipc_address_on_device)."""
         dev = src_k[0].device
-        assert src_k[0].dtype == torch.bfloat16 and dst_k[0].dtype == torch.bfloat16
-        assert src_k[0].is_contiguous() and dst_k[0].is_contiguous()
-        enable_peer_access(dev.index, dst_k[0].device.index)
+        assert src_k[0].dtype == torch.bfloat16 and src_k[0].is_contiguous()
         self.device = dev
         self.row = src_k[0][0].numel()  # kv_heads * head_dim elements per token row
-        interleave = lambda ks, vs: [t.data_ptr() for kv in zip(ks, vs) for t in kv]
-        self.src_base = torch.tensor(interleave(src_k, src_v), dtype=torch.int64, device=dev)
-        self.dst_base = torch.tensor(interleave(dst_k, dst_v), dtype=torch.int64, device=dev)
+        assert self.row == dst_row, f"KV row size mismatch: ours {self.row}, peer {dst_row}"
+        src = [t.data_ptr() for kv in zip(src_k, src_v) for t in kv]
+        dst = [a for kv in zip(dst_k_addrs, dst_v_addrs) for a in kv]
+        self.src_base = torch.tensor(src, dtype=torch.int64, device=dev)
+        self.dst_base = torch.tensor(dst, dtype=torch.int64, device=dev)
         self.nbuf = 2 * len(src_k)
 
     def push(self, src_idx: torch.Tensor, dst_idx: torch.Tensor) -> None:
