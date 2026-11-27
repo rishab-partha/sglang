@@ -198,10 +198,26 @@ def _push_p2p(jobs, k, v):
         from sglang.srt.ddserve.p2p_scatter import enable_all_peers
 
         enable_all_peers(dev.index)
-    for peer, (src_parts, dst_slots) in jobs.items():
-        if peer not in _scatter:
-            _scatter[peer] = _open_peer_p2p(peer, k, v)
-        src = torch.cat(src_parts).to(torch.int64)
-        dst = torch.tensor(dst_slots, dtype=torch.int64).to(dev, non_blocking=True)
-        _scatter[peer].push(src, dst)
-    torch.cuda.current_stream(dev).synchronize()  # only our own stream: nothing was queued on the peer GPU
+    # Side stream: with the overlap scheduler the NEXT batch's forward is already queued on the current stream, so a
+    # sync on it (or an event recorded after it) would wait for that forward too (d6p2: 8K-token pushes measured
+    # 107-142 ms instead of ~7). This batch's KV is complete: process_batch_result_prefill waited on its copy_done.
+    side = _side_stream(dev)
+    with torch.cuda.stream(side):
+        for peer, (src_parts, dst_slots) in jobs.items():
+            if peer not in _scatter:
+                _scatter[peer] = _open_peer_p2p(peer, k, v)
+            src = torch.cat(src_parts).to(torch.int64)
+            dst = torch.tensor(dst_slots, dtype=torch.int64).to(dev, non_blocking=True)
+            _scatter[peer].push(src, dst)
+        done = torch.cuda.Event()
+        done.record(side)
+    done.synchronize()  # only the scatter: nothing was queued on the peer GPU, nothing waits on the next forward
+
+
+_side = {}
+
+
+def _side_stream(dev):
+    if dev not in _side:
+        _side[dev] = torch.cuda.Stream(device=dev)
+    return _side[dev]
