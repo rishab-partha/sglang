@@ -35,6 +35,11 @@ class PhaseInbox:
     """Drains job messages and turns them into scheduler requests; sends seeds back to the job's peer."""
 
     def __init__(self):
+        from sglang.srt.runtime_context import get_device
+
+        # IdleSleeper polls only the tokenizer/rpc sockets, so an idle server would leave jobs queued for ~1 s.
+        if get_device().sleep_on_idle:
+            raise RuntimeError("DDSERVE_CHANNEL=zmq is incompatible with --sleep-on-idle")
         self.ctx = zmq.Context.instance()
         self.pull = self.ctx.socket(zmq.PULL)
         self.pull.bind(_path(os.environ["DDSERVE_NAME"], "jobs"))
