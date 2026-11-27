@@ -46,6 +46,18 @@ def enable_all_peers(ours: int) -> None:
             enable_peer_access(ours, peer)
 
 
+def _raw_ipc_handle(shared: bytes) -> bytes:
+    """The 64-byte cudaIpcMemHandle_t inside torch's shareable handle string. torch's CUDACachingAllocator
+    (shareIpcHandle) writes [version byte][type byte][handle]; type 'c' is a plain cudaMalloc block, 'e' an
+    expandable segment (cuMem VMM handles, which this path does not support). Older torch wrote the bare handle."""
+    if len(shared) == 64:
+        return shared
+    if len(shared) == 66 and shared[1:2] == b"c":
+        return shared[2:]
+    raise RuntimeError(f"unsupported CUDA IPC handle format: length {len(shared)}, header {shared[:2]!r} "
+                       "(expandable segments are not supported by the P2P push)")
+
+
 _ipc_open = {}  # (our device, handle bytes) -> base address of that IPC block mapped in OUR device's context
 
 
@@ -59,9 +71,7 @@ def ipc_address_on_device(rebuild_args, ours: int) -> int:
     from cuda.bindings import runtime as cudart
 
     (_, _, _, tensor_offset, _, dtype, _, handle, _, storage_offset_bytes, *_rest) = rebuild_args
-    key = (ours, bytes(handle))
-    if len(key[1]) != 64:  # cudaIpcMemHandle_t; other lengths mean expandable-segment handles, unsupported here
-        raise RuntimeError(f"unexpected CUDA IPC handle length {len(key[1])} (expandable segments on?)")
+    key = (ours, _raw_ipc_handle(bytes(handle)))
     if key not in _ipc_open:
         h = cudart.cudaIpcMemHandle_t()  # opaque 64-byte struct; cuda.bindings exposes only its address
         ctypes.memmove(h.getPtr(), key[1], 64)
