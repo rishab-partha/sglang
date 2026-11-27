@@ -49,9 +49,27 @@ def export_pool(allocator, name):
 # ~MBs), so a push must not allocate there: each peer gets fixed staging buffers (one K, one V, one index tensor),
 # allocated once when the peer is opened, and every push streams through them in chunks of this many tokens.
 STAGE_TOKENS = 4096  # 2 x 4096 x (kv heads x head dim) bf16 = 16 MB for Nemotron-8B; arbitrary, safe to change.
+# Kernels this process launches on the peer GPU can still need memory there (index_copy_ temporaries come from our
+# caching allocator on that device; a kernel's first launch loads its module). Both are made safe at open time,
+# while the peer still has free memory: a reserve block is allocated and freed so our allocator keeps a private
+# pool on the peer for temporaries, and the push kernels run once on dummy data.
+PEER_RESERVE_BYTES = 64 << 20  # Arbitrary; comfortably above index_copy_'s temporaries for one STAGE_TOKENS chunk.
 _staging = {}  # peer name -> (k staging, v staging, index staging), all on the peer's device
 P2P = os.environ.get("DDSERVE_P2P") == "1"  # B-v2: scatter from our GPU into the peer pool (p2p_scatter.py)
 _scatter = {}  # peer name -> PeerScatter
+
+
+def _warm_peer(dev, staging):
+    """Reserve a private allocator pool on the peer device and load the push kernels there (see PEER_RESERVE_BYTES)."""
+    sk, _, sidx = staging
+    reserve = torch.empty(PEER_RESERVE_BYTES, dtype=torch.uint8, device=dev)
+    dummy = torch.empty((2, *sk.shape[1:]), dtype=sk.dtype, device=dev)
+    sidx[:2].copy_(torch.arange(2))
+    src = torch.zeros((2, *sk.shape[1:]), dtype=sk.dtype, device=torch.cuda.current_device())
+    sk[:2].copy_(src)  # cross-device copy into staging
+    dummy.index_copy_(0, sidx[:2], sk[:2])  # the scatter kernel, as used in pushes
+    torch.cuda.synchronize(dev)
+    del reserve, dummy  # freed into our caching allocator's pool on dev, not back to the driver
 
 
 def _peer(name):
@@ -68,6 +86,7 @@ def _peer(name):
         _staging[name] = (torch.empty((STAGE_TOKENS, *k0.shape[1:]), dtype=k0.dtype, device=k0.device),
                           torch.empty((STAGE_TOKENS, *k0.shape[1:]), dtype=k0.dtype, device=k0.device),
                           torch.empty(STAGE_TOKENS, dtype=torch.int64, device=k0.device))
+        _warm_peer(k0.device, _staging[name])
         logger.info(f"ddserve: opened KV pool of {name} on {k0.device} ({STAGE_TOKENS}-token staging buffers)")
     return _peers[name]
 
@@ -101,6 +120,9 @@ def _push_staged(jobs, k, v):
         pk, pv = _peer(peer)
         sk, sv, sidx = _staging[peer]
         dev = pk[0].device
+        if torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev) < PEER_RESERVE_BYTES // 2:
+            logger.warning(f"ddserve: private pool on {dev} was released (empty_cache?); re-warming {peer}")
+            _warm_peer(dev, _staging[peer])
         src = torch.cat(src_parts).to(torch.int64)  # on this (phase) server's own device
         dst = torch.tensor(dst_slots, dtype=torch.int64)  # CPU; copied into the peer's index staging per chunk
         for lo in range(0, len(dst_slots), STAGE_TOKENS):
