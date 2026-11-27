@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from sglang.srt.ddserve import channel
 from sglang.srt.ddserve.kv_ipc import export_pool
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,16 @@ class RemotePhases:
         self.refresh_inflight_max = int(cap) if cap is not None else None
         self.refresh_inflight = 0  # scheduler thread only
         self.prompt_tokens_inflight = 0  # scheduler thread only
+        # Direct channel (DDSERVE_CHANNEL=zmq): jobs go to phase/hybrid servers by name over ZMQ, not HTTP.
+        self.phase_name = {self.prompt_url: os.environ.get("DDSERVE_PROMPT_NAME"),
+                           self.refresh_url: os.environ.get("DDSERVE_REFRESH_NAME")}
+        self.inflight = {}  # job id -> (req, job); scheduler thread only
+        self.job_seq = 0  # scheduler thread only
+        self.chan = channel.DenoiseChannel(self.name) if channel.ENABLED else None
+        if self.chan is not None:
+            for url, nm in self.phase_name.items():
+                if url is not None and nm is None:
+                    raise RuntimeError(f"DDSERVE_CHANNEL=zmq needs DDSERVE_PROMPT_NAME / DDSERVE_REFRESH_NAME for {url}")
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
                     f"refresh={self.refresh_url} warm={self.warm_url}")
@@ -121,7 +132,9 @@ class RemotePhases:
             self.num_pending += 1
             self.prompt_tokens_inflight += job["prompt_tokens"]
             self.refresh_inflight += kind == "refresh"
-            if self.batch_dispatch and kind in self.batch_kinds:
+            if self.chan is not None:
+                self._send_channel(req, job)
+            elif self.batch_dispatch and kind in self.batch_kinds:
                 groups.setdefault(job["url"], []).append((req, job))
             else:
                 self._pool.submit(self._run_job, req, job)
@@ -130,7 +143,26 @@ class RemotePhases:
         for url, items in groups.items():
             self._pool.submit(self._run_batch, url, items)
 
+    def _send_channel(self, req, job):
+        self.job_seq += 1
+        job["id"] = f"{self.name}-{self.job_seq}"
+        job["t_send"] = time.perf_counter()
+        self.inflight[job["id"]] = (req, job)
+        self.chan.send(self.phase_name[job["url"]], {
+            "id": job["id"], "peer": self.name, "tokens": job["tokens"], "slots": job["slots"],
+            "start": job["start"], "kind": job["kind"]})
+
+    def _drain_channel(self):
+        for job_id, seed, err in self.chan.drain():
+            entry = self.inflight.pop(job_id, None)
+            if entry is None:  # duplicate reply
+                continue
+            req, job = entry
+            self._finish(req, job, seed, None if err is None else RuntimeError(err), time.perf_counter() - job["t_send"])
+
     def pop_done(self):
+        if self.chan is not None:
+            self._drain_channel()
         while self._done:
             self.num_pending -= 1
             req, seed, err, prompt_tokens = self._done.popleft()
