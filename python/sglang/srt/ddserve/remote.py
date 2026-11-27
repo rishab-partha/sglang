@@ -1,0 +1,163 @@
+"""Denoise-server side of ddserve: run prefill-phase work (prompt prefill, block refresh) on phase servers.
+
+The dLLM scheduler builds prefill-phase batches exactly as for local execution (KV slots allocated,
+fill ids prepared). Instead of a forward pass, each request of such a batch is sent to its phase server,
+which computes the causal KV, writes it into this server's slots over CUDA IPC, and returns the seed (the
+argmax next token). Until then the request is `ddserve_pending` and invisible to the dLLM queues; when the
+seed arrives it gets the same bookkeeping a local prefill-phase forward would have given it.
+"""
+
+import logging
+import os
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+from sglang.srt.ddserve.kv_ipc import export_pool
+
+logger = logging.getLogger(__name__)
+
+
+class RemotePhases:
+    def __init__(self, *, allocator, req_to_token_pool):
+        self.name = os.environ["DDSERVE_NAME"]
+        self.prompt_url = os.environ.get("DDSERVE_PROMPT_URL") or None
+        self.refresh_url = os.environ.get("DDSERVE_REFRESH_URL") or None
+        self.warm_url = os.environ.get("DDSERVE_WARM_URL") or None
+        self.req_to_token_pool = req_to_token_pool
+        self._done = deque()
+        self._local = threading.local()
+        # Arbitrary; comfortably above --max-running-requests so dispatch never queues client-side.
+        self._pool = ThreadPoolExecutor(max_workers=256, thread_name_prefix="ddserve")
+        self.stats = {"prompt": 0, "refresh": 0, "remote_s": 0.0, "prompt_remote_s": 0.0, "refresh_remote_s": 0.0,
+                      "errors": 0}
+        self.num_pending = 0  # touched only by the scheduler thread (dispatch / pop_done)
+        # D5/D6 options (unset = D2-D4 behaviour): one HTTP call per phase server per scheduling pass; prompts
+        # shorter than LOCAL_PROMPT_MAX tokens, or that would push the prompt tokens in flight on the prompt
+        # server past REMOTE_PROMPT_BUDGET, are prefilled locally on the denoise GPU instead.
+        self.batch_dispatch = os.environ.get("DDSERVE_BATCH_DISPATCH") == "1"
+        # Job kinds that are batched (D5b: "prompt" only, so a refresh never waits for a pass's slowest job).
+        self.batch_kinds = set(os.environ.get("DDSERVE_BATCH_KINDS", "prompt,refresh").split(","))
+        self.local_prompt_max = int(os.environ.get("DDSERVE_LOCAL_PROMPT_MAX", "0"))
+        self.remote_prompt_budget = int(os.environ.get("DDSERVE_REMOTE_PROMPT_BUDGET", "0"))
+        self.prompt_tokens_inflight = 0  # scheduler thread only
+        export_pool(allocator, self.name)
+        logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
+                    f"refresh={self.refresh_url} warm={self.warm_url}")
+
+    def url_for(self, req):
+        if len(req.output_ids) != 0:
+            return self.refresh_url
+        if self.prompt_url is None:
+            return None
+        n = len(req.origin_input_ids)
+        if n < self.local_prompt_max:
+            return None
+        if self.remote_prompt_budget and self.prompt_tokens_inflight + n > self.remote_prompt_budget:
+            return None  # prompt server backlog is full: overflow to the local GPU
+        return self.prompt_url
+
+    def is_remote(self, req) -> bool:
+        return self.url_for(req) is not None
+
+    def dispatch(self, batch):
+        groups = {}
+        for req in batch.reqs:
+            start, end = req.prefix_len, req.extend_end
+            row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+            kind = "prompt" if len(req.output_ids) == 0 else "refresh"
+            # Not url_for(): the in-flight budget it checks moves as this loop dispatches.
+            job = {"url": self.prompt_url if kind == "prompt" else self.refresh_url,
+                   "tokens": list(req.full_untruncated_fill_ids[:end]),
+                   "start": start, "slots": row[start:end].tolist(), "kind": kind,
+                   "prompt_tokens": len(req.origin_input_ids) if kind == "prompt" else 0}
+            req.ddserve_pending = True
+            self.num_pending += 1
+            self.prompt_tokens_inflight += job["prompt_tokens"]
+            if self.batch_dispatch and kind in self.batch_kinds:
+                groups.setdefault(job["url"], []).append((req, job))
+            else:
+                self._pool.submit(self._run_job, req, job)
+            if kind == "prompt" and self.warm_url is not None:
+                self._pool.submit(self._warm, job["tokens"])
+        for url, items in groups.items():
+            self._pool.submit(self._run_batch, url, items)
+
+    def pop_done(self):
+        while self._done:
+            self.num_pending -= 1
+            req, seed, err, prompt_tokens = self._done.popleft()
+            self.prompt_tokens_inflight -= prompt_tokens
+            yield req, seed, err
+
+    def _session(self):
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = self._local.session = requests.Session()
+        return s
+
+    def _custom_params(self, job):
+        return {"ddserve_peer": self.name, "ddserve_slots": job["slots"], "ddserve_start": job["start"],
+                "ddserve_kind": job["kind"]}
+
+    def _generate(self, url, tokens, custom_params=None):
+        sp = {"temperature": 0, "max_new_tokens": 1}
+        if custom_params:
+            sp["custom_params"] = custom_params
+        return self._post(url, {"input_ids": tokens, "sampling_params": sp})
+
+    def _post(self, url, body):
+        # A pooled keep-alive connection can be closed by the server just as it is reused; resending is safe
+        # (the phase server rewrites the same KV into the same slots and returns the same seed).
+        for attempt in range(4):
+            try:
+                r = self._session().post(url + "/generate", json=body, timeout=1800)
+                break
+            except requests.ConnectionError:
+                if attempt == 3:
+                    raise
+                self._local.session = None
+                time.sleep(0.05 * (attempt + 1))
+        r.raise_for_status()
+        return r.json()
+
+    def _finish(self, req, job, seed, err, dt):
+        if err is None:
+            self.stats[job["kind"]] += 1
+            self.stats["remote_s"] += dt
+            self.stats[job["kind"] + "_remote_s"] += dt
+        else:
+            self.stats["errors"] += 1
+            logger.error(f"ddserve {job['kind']} job for {req.rid} failed: {err!r}")
+        self._done.append((req, seed, err, job["prompt_tokens"]))
+
+    def _run_job(self, req, job):
+        t0 = time.perf_counter()
+        try:
+            out = self._generate(job["url"], job["tokens"], self._custom_params(job))
+            self._finish(req, job, int(out["output_ids"][0]), None, time.perf_counter() - t0)
+        except Exception as e:  # noqa: BLE001
+            self._finish(req, job, None, e, 0.0)
+
+    def _run_batch(self, url, items):
+        """All of one pass's jobs for one phase server as a single batched /generate call."""
+        t0 = time.perf_counter()
+        sp = [{"temperature": 0, "max_new_tokens": 1, "custom_params": self._custom_params(job)}
+              for _, job in items]
+        try:
+            outs = self._post(url, {"input_ids": [job["tokens"] for _, job in items], "sampling_params": sp})
+            dt = time.perf_counter() - t0
+            for (req, job), out in zip(items, outs):
+                self._finish(req, job, int(out["output_ids"][0]), None, dt)
+        except Exception as e:  # noqa: BLE001
+            for req, job in items:
+                self._finish(req, job, None, e, 0.0)
+
+    def _warm(self, tokens):
+        try:
+            self._generate(self.warm_url, tokens)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"ddserve warm request failed: {e!r}")

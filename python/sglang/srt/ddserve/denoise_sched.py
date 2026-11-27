@@ -1,0 +1,59 @@
+"""Step-aware denoise scheduling (enabled by DDSERVE_DENOISE_POLICY=srpt).
+
+FDFO block diffusion runs one denoising step per scheduling pass for every request whose block is still open;
+a block needs 1-32 steps (mean 7-24 depending on the workload, CV 0.3-1.0) and a request a few to tens of
+blocks. Each pass this policy advances only the DDSERVE_DENOISE_CAP requests with the least predicted remaining
+denoise steps (shortest-remaining-processing-time), so short requests are not stuck behind long ones:
+
+  per-block steps  s = mean steps of the request's own resolved blocks, else the server's running mean
+  blocks left      b = clamp(server's running mean blocks per request - resolved, 1, max_new_tokens budget)
+  remaining steps  R = max(1, s - steps already spent on the open block) + (b - 1) * s
+  first block      R = max(1, s - steps spent)  (only the open block counts, so TTFT is not penalised)
+  score            R - DDSERVE_DENOISE_AGING * passes skipped   (aging: nothing starves)
+
+A request left out of a pass keeps its partial block, exactly as when the staging budget truncates a batch.
+"""
+
+import os
+
+POLICY = os.environ.get("DDSERVE_DENOISE_POLICY") or None
+CAP = int(os.environ.get("DDSERVE_DENOISE_CAP", "32"))
+AGING = float(os.environ.get("DDSERVE_DENOISE_AGING", "1.0"))
+EMA = 0.02  # Arbitrary smoothing of the server-wide means.
+
+
+class DenoiseScheduler:
+    def __init__(self, block_size: int):
+        self.block = block_size
+        self.mean_steps = 15.0  # Overwritten within a few blocks; picked from the middle of the measured range.
+        self.mean_blocks = 8.0
+
+    def observe_block(self, req, steps: int) -> None:
+        req.dllm_block_hist.append(steps)
+        self.mean_steps += EMA * (steps - self.mean_steps)
+
+    def observe_finish(self, req) -> None:
+        self.mean_blocks += EMA * (len(req.dllm_block_hist) - self.mean_blocks)
+
+    def remaining_steps(self, req) -> float:
+        hist = req.dllm_block_hist
+        per_block = sum(hist) / len(hist) if hist else self.mean_steps
+        open_block = max(1.0, per_block - req.dllm_block_steps)
+        if not req.output_ids:
+            return open_block
+        budget = max(1, -(-(req.sampling_params.max_new_tokens - len(req.output_ids)) // self.block))
+        blocks_left = min(budget, max(1.0, self.mean_blocks - len(hist)))
+        return open_block + (blocks_left - 1) * per_block
+
+    def select(self, reqs):
+        if len(reqs) <= CAP:
+            for r in reqs:
+                r.dllm_skipped = 0
+            return reqs
+        ranked = sorted(reqs, key=lambda r: self.remaining_steps(r) - AGING * r.dllm_skipped)
+        chosen, rest = ranked[:CAP], ranked[CAP:]
+        for r in chosen:
+            r.dllm_skipped = 0
+        for r in rest:
+            r.dllm_skipped += 1
+        return chosen

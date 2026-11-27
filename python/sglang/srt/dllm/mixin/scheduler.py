@@ -4,9 +4,11 @@ import logging
 from array import array
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
 
+from sglang.srt.ddserve import role as ddserve_role
+from sglang.srt.ddserve import denoise_sched, step_log
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -36,6 +38,8 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
         )
+        # ddserve RemotePhases, created on the first scheduling step of a DDSERVE_ROLE=denoise server.
+        self.ddserve = None
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
         self.request_retirer.abort(req)
@@ -49,7 +53,87 @@ class SchedulerDllmMixin:
     def get_new_batch_dllm(
         self: Scheduler, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
-        """Generate a new batch for DLLM (Diffusion LLM) scheduling."""
+        """Generate a new batch for DLLM scheduling; ddserve denoise servers send prefill-phase work out."""
+        if ddserve_role() != "denoise":
+            return self._get_new_batch_dllm_local(running_batch)
+        if self.ddserve is None:
+            from sglang.srt.ddserve.remote import RemotePhases
+
+            self.ddserve = RemotePhases(
+                allocator=self.token_to_kv_pool_allocator,
+                req_to_token_pool=self.req_to_token_pool,
+            )
+        self._ddserve_collect_done()
+        self.dllm_manager.init_next_round()
+        self._ddserve_dispatch_remote(running_batch)
+        # Prompts kept local (D5/D6: short or over the remote budget) need the same KV admission control.
+        self.dllm_manager.prefill_filter = self._ddserve_admission_filter(
+            route=lambda req: not self.ddserve.is_remote(req)
+        )
+        try:
+            return self._get_new_batch_dllm_local(running_batch)
+        finally:
+            self.dllm_manager.prefill_filter = None
+
+    def _ddserve_dispatch_remote(self: Scheduler, running_batch: ScheduleBatch) -> None:
+        mgr = self.dllm_manager
+        mgr.prefill_filter, mgr.decode_disabled = self._ddserve_admission_filter(route=self.ddserve.is_remote), True
+        try:
+            batch = self._get_new_batch_dllm_local(running_batch)
+        finally:
+            mgr.prefill_filter, mgr.decode_disabled = None, False
+        if batch is None:
+            return
+        assert not batch.forward_mode.is_dllm_extend(), "ddserve remote pass built a denoise batch"
+        self.ddserve.dispatch(batch)
+        mgr.staging_queue = [req for req in mgr.staging_queue if not req.ddserve_pending]
+
+    def _ddserve_admission_filter(self: Scheduler, route: Callable[[Req], bool]) -> Callable[[Req], bool]:
+        """Prefill filter for one pass (route selects its requests) that only admits a new prompt if its KV plus every admitted request's remaining
+        output blocks still fit. Without it, prompts (sent out without waiting for local compute) fill the pool and
+        the admitted requests can never allocate their next block: dLLM mode has no retraction, so it deadlocks."""
+        block = self.dllm_config.block_size
+
+        def out_need(req: Req) -> int:
+            left = max(0, req.sampling_params.max_new_tokens - len(req.output_ids))
+            return -(-left // block) * block + block
+
+        held = [r for r in self.dllm_manager.waiting_queue if r.dllm_phase != DllmReqPhase.INCOMING_PREFILL]
+        budget = self.token_to_kv_pool_allocator.available_size() - sum(out_need(r) for r in held)
+        state = {"budget": budget, "blocked": False, "any_held": bool(held)}
+
+        def admit(req: Req) -> bool:
+            if not route(req):
+                return False
+            if req.dllm_phase != DllmReqPhase.INCOMING_PREFILL:
+                return True  # refresh of an admitted request: its KV is already accounted for
+            need = len(req.origin_input_ids) + out_need(req)
+            if state["blocked"] or (need > state["budget"] and state["any_held"]):
+                state["blocked"] = True  # FCFS: do not let smaller prompts overtake a waiting large one
+                return False
+            state["budget"] -= need
+            state["any_held"] = True
+            return True
+
+        return admit
+
+    def _ddserve_collect_done(self: Scheduler) -> None:
+        for req, seed, err in self.ddserve.pop_done():
+            req.ddserve_pending = False
+            if err is not None:
+                self.dllm_manager.take(lambda r, failed=req: r is failed)
+                req.finish_outside_step(FINISH_ABORT(f"ddserve remote phase failed: {err!r}"))
+                self._finish_dllm_request_if_needed(req)
+                self.output_streamer.stream_output([req], False)
+                continue
+            # Same state FastDiffuser.run leaves after a local causal pass.
+            req.dllm_algo_state = {"seed": seed, "started": False, "steps": 0}
+            self.finish_dllm_forward(req)
+            self.dllm_manager.staging_queue.append(req)
+
+    def _get_new_batch_dllm_local(
+        self: Scheduler, running_batch: ScheduleBatch
+    ) -> Optional[ScheduleBatch]:
         if self.enable_priority_preemption:
             running_batch.batch_is_full = False
 
@@ -141,6 +225,17 @@ class SchedulerDllmMixin:
                 next_token_ids = result.next_token_ids[idx]
                 assert len(next_token_ids) == block_size
 
+                req.dllm_block_steps += 1
+                if step_log.enabled():
+                    req.dllm_block_masked.append(sum(t == self.dllm_config.mask_id for t in next_token_ids))
+                if result.accept_length_per_req_cpu[idx] != 0:
+                    self.dllm_manager.denoise_sched.observe_block(req, req.dllm_block_steps)
+                    if step_log.enabled():
+                        step_log.record(req, block=len(req.output_ids) // block_size, steps=req.dllm_block_steps,
+                                        masked=req.dllm_block_masked)
+                        req.dllm_block_masked = []
+                    req.dllm_block_steps = 0
+
                 if result.accept_length_per_req_cpu[idx] == 0:
                     # Unresolved: keep partial state and KV for the next FDFO round.
                     req.dllm_incomplete_ids = array("q", next_token_ids)
@@ -191,6 +286,8 @@ class SchedulerDllmMixin:
                 req.output_ids.extend(next_token_ids)
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
                 self._finish_dllm_request_if_needed(req)
+                if req.finished():
+                    self.dllm_manager.denoise_sched.observe_finish(req)
 
             self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
             self.token_to_kv_pool_allocator.free_group_end()
@@ -472,14 +569,33 @@ class DllmManager:
         # A subset of the waiting queue.
         self.staging_queue: List[Req] = []
         self._abort_one = abort
+        # ddserve: restrict which prefill-phase requests a scheduling pass may take, or skip denoising.
+        self.prefill_filter: Optional[Callable[[Req], bool]] = None
+        self.decode_disabled = False
+        self.denoise_sched = denoise_sched.DenoiseScheduler(
+            dllm_config.block_size if dllm_config is not None else 32
+        )
 
     def get_prefill_requests(self) -> List[Req]:
         """Get all prefill requests from waiting queue."""
-        return [req for req in self.waiting_queue if req.is_dllm_prefill()]
+        return [
+            req
+            for req in self.waiting_queue
+            if req.is_dllm_prefill()
+            and not req.ddserve_pending
+            and (self.prefill_filter is None or self.prefill_filter(req))
+        ]
 
     def get_decode_requests(self) -> List[Req]:
         """Get all decode requests from waiting queue."""
-        return [req for req in self.waiting_queue if not req.is_dllm_prefill()]
+        if self.decode_disabled:
+            return []
+        reqs = [
+            req
+            for req in self.waiting_queue
+            if not req.is_dllm_prefill() and not req.ddserve_pending
+        ]
+        return self.denoise_sched.select(reqs) if denoise_sched.POLICY else reqs
 
     def add_waiting_reqs(self, reqs: Union[Req, List[Req]]) -> None:
         """Add requests to waiting queue with redundancy check."""

@@ -2116,6 +2116,9 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        from sglang.srt.ddserve import phase_timing
+
+        phase_timer = phase_timing.PhaseTimer(dp_rank=get_parallel().dp_rank) if phase_timing.enabled() else None
         while True:
             if self.gracefully_exit:
                 break
@@ -2137,12 +2140,21 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                t_launch = time.perf_counter()
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
+                if phase_timer is not None:
+                    # Not every result path waits for the forward (a dLLM causal pass returns without a sync);
+                    # without this its GPU time would land on the next batch.
+                    torch.cuda.synchronize()
+                    phase_timer.remote = self.ddserve
+                    phase_timer.record(batch, time.perf_counter() - t_launch)
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self._sched_idled = True
                 self.on_idle()
+                if phase_timer is not None:
+                    phase_timer.tick()
 
             # Update last_batch
             self.last_batch = batch
@@ -5873,6 +5885,8 @@ class Scheduler(
         idle = (
             self.running_batch.is_empty()
             and not self.dllm_manager.any_staging_reqs()
+            # ddserve: requests whose prefill-phase work is on a remote phase server hold KV here.
+            and (self.ddserve is None or self.ddserve.num_pending == 0)
             and (self.last_batch is None or self.last_batch.is_empty())
             and (not self.enable_overlap or len(self.result_queue) == 0)
             and self._pp_microbatches_drained()

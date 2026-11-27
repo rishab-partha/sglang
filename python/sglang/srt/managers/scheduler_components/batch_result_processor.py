@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.srt.ddserve import role as ddserve_role
 import logging
 from dataclasses import dataclass
 from functools import partial
@@ -366,6 +367,14 @@ class SchedulerBatchResultProcessor:
         if self.is_generation:
             if result.copy_done is not None:
                 result.copy_done.synchronize()
+            if ddserve_role() == "phase":
+                from sglang.srt.ddserve.kv_ipc import push_batch as ddserve_push_batch
+
+                ddserve_push_batch(
+                    batch=batch,
+                    allocator=self.token_to_kv_pool_allocator,
+                    req_to_token_pool=self.req_to_token_pool,
+                )
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )

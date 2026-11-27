@@ -22,6 +22,13 @@ class ReqDllmMixin:
         self.dllm_config = dllm_config
         self.dllm_block_offset = 0
         self.dllm_has_literal_mask = False
+        # ddserve: True while this request's prefill-phase work runs on a remote phase server.
+        self.ddserve_pending = False
+        # Denoise steps spent on the current (unresolved) block; read by ddserve's step-aware scheduling.
+        self.dllm_block_steps = 0
+        self.dllm_block_masked = []  # masked tokens left after each step of the current block (step log only)
+        self.dllm_block_hist = []  # steps each resolved block needed (step-aware denoise scheduling)
+        self.dllm_skipped = 0  # consecutive scheduling passes this request was left out of
         self.reset_dllm_progress()
 
     def reset_dllm_progress(self: Req):
