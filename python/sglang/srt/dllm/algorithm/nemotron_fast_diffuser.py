@@ -3,6 +3,7 @@
 """Greedy block diffusion with a causal next-token seed."""
 
 import math
+import os
 
 import torch
 
@@ -36,11 +37,14 @@ class NemotronFastDiffuser(DllmAlgorithm):
             raise ValueError(
                 f"{cls.__name__} does not support speculative or two-batch overlap decoding"
             )
+        # ddserve experiment C: DDSERVE_FD_RADIX=1 keeps the radix cache. Only causal context KV
+        # (block-aligned, below dllm_block_offset) is ever inserted; see RequestRetirer.release.
+        keep_radix = os.environ.get("DDSERVE_FD_RADIX") == "1"
         declare_resolution(
             server_args,
             cls.__name__,
-            disable_radix_cache=True,
             chunked_prefill_size=-1,
+            **({} if keep_radix else {"disable_radix_cache": True}),
         )
 
     @classmethod

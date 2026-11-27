@@ -93,6 +93,10 @@ class RequestRetirer:
                 )
             # No-op once the group retired; member rows are not freed here.
             self.beam_coordinator.retire_group(req)
+        if checkpoint and req.is_dllm() and req.dllm_config.requires_separate_context_encoding:
+            # KV past dllm_block_offset is the open or last-resolved block, computed with
+            # bidirectional attention; only the causal context below it may enter the tree.
+            req.kv.truncate_committed(req.dllm_block_offset)
         discard_kv_cache_backup(req, self.tree_cache)
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
