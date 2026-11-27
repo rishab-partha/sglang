@@ -40,6 +40,8 @@ class SchedulerDllmMixin:
         )
         # ddserve RemotePhases, created on the first scheduling step of a DDSERVE_ROLE=denoise server.
         self.ddserve = None
+        # ddserve HybridShare, created on the first scheduling step of a DDSERVE_ROLE=hybrid server.
+        self.ddserve_share = None
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
         self.request_retirer.abort(req)
@@ -54,6 +56,8 @@ class SchedulerDllmMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> Optional[ScheduleBatch]:
         """Generate a new batch for DLLM scheduling; ddserve denoise servers send prefill-phase work out."""
+        if ddserve_role() == "hybrid":
+            return self._get_new_batch_dllm_hybrid(running_batch)
         if ddserve_role() != "denoise":
             return self._get_new_batch_dllm_local(running_batch)
         if self.ddserve is None:
@@ -75,6 +79,21 @@ class SchedulerDllmMixin:
         finally:
             self.dllm_manager.prefill_filter = None
 
+    def _get_new_batch_dllm_hybrid(self: Scheduler, running_batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+        """Hybrid: own prompts get the same KV admission control as a denoise server's local prompts (peers' jobs
+        have max_new_tokens=1, so they reserve almost nothing); see _process_dllm_batches for the time share."""
+        if self.ddserve_share is None:
+            from sglang.srt.ddserve.hybrid_share import HybridShare
+
+            self.ddserve_share = HybridShare()
+        self.dllm_manager.prefill_filter = self._ddserve_admission_filter(
+            route=lambda req: True, reclaimable=self.tree_cache.evictable_size()
+        )
+        try:
+            return self._get_new_batch_dllm_local(running_batch)
+        finally:
+            self.dllm_manager.prefill_filter = None
+
     def _ddserve_dispatch_remote(self: Scheduler, running_batch: ScheduleBatch) -> None:
         mgr = self.dllm_manager
         mgr.prefill_filter, mgr.decode_disabled = self._ddserve_admission_filter(route=self.ddserve.is_remote), True
@@ -88,7 +107,9 @@ class SchedulerDllmMixin:
         self.ddserve.dispatch(batch)
         mgr.staging_queue = [req for req in mgr.staging_queue if not req.ddserve_pending]
 
-    def _ddserve_admission_filter(self: Scheduler, route: Callable[[Req], bool]) -> Callable[[Req], bool]:
+    def _ddserve_admission_filter(
+        self: Scheduler, route: Callable[[Req], bool], reclaimable: int = 0
+    ) -> Callable[[Req], bool]:
         """Prefill filter for one pass (route selects its requests) that only admits a new prompt if its KV plus every admitted request's remaining
         output blocks still fit. Without it, prompts (sent out without waiting for local compute) fill the pool and
         the admitted requests can never allocate their next block: dLLM mode has no retraction, so it deadlocks."""
@@ -99,7 +120,7 @@ class SchedulerDllmMixin:
             return -(-left // block) * block + block
 
         held = [r for r in self.dllm_manager.waiting_queue if r.dllm_phase != DllmReqPhase.INCOMING_PREFILL]
-        budget = self.token_to_kv_pool_allocator.available_size() - sum(out_need(r) for r in held)
+        budget = self.token_to_kv_pool_allocator.available_size() + reclaimable - sum(out_need(r) for r in held)
         state = {"budget": budget, "blocked": False, "any_held": bool(held)}
 
         def admit(req: Req) -> bool:
@@ -429,6 +450,8 @@ class SchedulerDllmMixin:
         self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
     ) -> ForwardMode:
         """Process prefill or decode batches for DLLM."""
+        if ddserve_role() == "hybrid":
+            return self._process_dllm_batches_hybrid(adder, running_batch=running_batch)
         # Try prefill batch first
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
@@ -455,6 +478,42 @@ class SchedulerDllmMixin:
                 running_batch=running_batch,
             )
             return ForwardMode.DLLM_EXTEND
+
+    def _process_dllm_batches_hybrid(
+        self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> ForwardMode:
+        """Peers' prompt jobs never stop arriving, so stock prefill-first would starve this server's own denoising
+        requests until their KV fills the pool and nothing can run. Pick the phase by wall-time share, and fall
+        through to the other phase when the chosen one forms no batch."""
+        prefill_reqs = self.dllm_manager.get_prefill_requests()
+        mgr = self.dllm_manager
+        has_decode = not mgr.decode_disabled and any(
+            not r.is_dllm_prefill() and not r.ddserve_pending for r in mgr.waiting_queue
+        )
+        order = ("prefill", "decode")
+        if prefill_reqs and has_decode and not self.ddserve_share.prefill_turn():
+            order = ("decode", "prefill")
+        for kind in order:
+            # get_decode_requests may age skipped requests (SRPT), so only call it for a pass that is attempted.
+            reqs = prefill_reqs if kind == "prefill" else (mgr.get_decode_requests() if has_decode else [])
+            if not reqs:
+                continue
+            if kind == "prefill":
+                self._process_batch_by_phase(
+                    adder, reqs, DllmReqPhase.STAGING_PREFILL, DllmReqPhase.INCOMING_PREFILL,
+                    running_batch=running_batch,
+                )
+            else:
+                self._process_batch_by_phase(
+                    adder, reqs, DllmReqPhase.STAGING_DECODE, DllmReqPhase.INCOMING_DECODE,
+                    running_batch=running_batch,
+                )
+            if adder.can_run_list:
+                self.ddserve_share.start(kind)
+                return ForwardMode.EXTEND if kind == "prefill" else ForwardMode.DLLM_EXTEND
+            # A prompt that does not fit marks the batch full; a denoise block may still fit.
+            running_batch.batch_is_full = False
+        return ForwardMode.DLLM_EXTEND
 
     def _process_batch_by_phase(
         self,
