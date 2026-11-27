@@ -61,6 +61,15 @@ P2P = os.environ.get("DDSERVE_P2P") == "1"  # B-v2: scatter from our GPU into th
 _scatter = {}  # peer name -> PeerScatter
 
 
+_pool_warned = set()
+
+
+def _warn_pool_released(dev, peer):
+    if peer not in _pool_warned:
+        _pool_warned.add(peer)
+        logger.warning(f"ddserve: private allocator pool on {dev} was released; pushes to {peer} continue without it")
+
+
 def _warm_peer(dev, staging):
     """Reserve a private allocator pool on the peer device and load the push kernels there (see PEER_RESERVE_BYTES)."""
     sk, _, sidx = staging
@@ -138,8 +147,9 @@ def _push_staged(jobs, k, v):
         sk, sv, sidx = _staging[peer]
         dev = pk[0].device
         if torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev) < PEER_RESERVE_BYTES // 2:
-            logger.warning(f"ddserve: private pool on {dev} was released (empty_cache?); re-warming {peer}")
-            _warm_peer(dev, _staging[peer])
+            # Re-warming here would allocate on a full peer under load, the exact failure it guards against
+            # (D9 main: OOM inside a re-warm), so only report it; the push proceeds without the private pool.
+            _warn_pool_released(dev, peer)
         src = torch.cat(src_parts).to(torch.int64)  # on this (phase) server's own device
         dst = torch.tensor(dst_slots, dtype=torch.int64)  # CPU; copied into the peer's index staging per chunk
         for lo in range(0, len(dst_slots), STAGE_TOKENS):
