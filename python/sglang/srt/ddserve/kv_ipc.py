@@ -153,6 +153,30 @@ def _push_staged(jobs, k, v):
         torch.cuda.synchronize(dev)
 
 
+def _open_peer_p2p(name, k, v):
+    """PeerScatter for a peer whose pool handles are mapped under OUR device (not torch's rebuild, which maps them
+    under the peer's device, where our kernels cannot reach them)."""
+    from sglang.srt.ddserve.p2p_scatter import PeerScatter, ipc_address_on_device
+
+    path = os.path.join(_ipc_dir(), f"{name}.pkl")
+    for _ in range(600):
+        if os.path.exists(path):
+            break
+        time.sleep(0.1)
+    with open(path, "rb") as f:
+        h = pickle.load(f)
+    ours = k[0].device.index
+    shape, dtype = h["shape"], h["dtype"]
+    assert dtype == "torch.bfloat16", f"P2P push needs a bf16 peer pool, got {dtype}"
+    row = 1
+    for d in shape[1:]:
+        row *= d
+    addrs_k = [ipc_address_on_device(args, ours) for _, args in h["k"]]
+    addrs_v = [ipc_address_on_device(args, ours) for _, args in h["v"]]
+    logger.info(f"ddserve: mapped KV pool of {name} on device {ours} for P2P pushes ({len(addrs_k)} layers)")
+    return PeerScatter(k, v, addrs_k, addrs_v, row)
+
+
 def _push_p2p(jobs, k, v):
     from sglang.srt.ddserve.p2p_scatter import PeerScatter
 
@@ -160,12 +184,10 @@ def _push_p2p(jobs, k, v):
     if not _scatter:
         from sglang.srt.ddserve.p2p_scatter import enable_all_peers
 
-        assert not _peers, "peer pools were opened before peer access was enabled"
         enable_all_peers(dev.index)
     for peer, (src_parts, dst_slots) in jobs.items():
         if peer not in _scatter:
-            pk, pv = _peer(peer)
-            _scatter[peer] = PeerScatter(k, v, pk, pv)
+            _scatter[peer] = _open_peer_p2p(peer, k, v)
         src = torch.cat(src_parts).to(torch.int64)
         dst = torch.tensor(dst_slots, dtype=torch.int64).to(dev, non_blocking=True)
         _scatter[peer].push(src, dst)
