@@ -62,14 +62,18 @@ _scatter = {}  # peer name -> PeerScatter
 def _warm_peer(dev, staging):
     """Reserve a private allocator pool on the peer device and load the push kernels there (see PEER_RESERVE_BYTES)."""
     sk, _, sidx = staging
+    n = sk.shape[0]
+    # Large pool (>= 1 MB requests) and small pool (< 1 MB, 2 MB segments) are separate; cache segments in both.
     reserve = torch.empty(PEER_RESERVE_BYTES, dtype=torch.uint8, device=dev)
-    dummy = torch.empty((2, *sk.shape[1:]), dtype=sk.dtype, device=dev)
-    sidx[:2].copy_(torch.arange(2))
-    src = torch.zeros((2, *sk.shape[1:]), dtype=sk.dtype, device=torch.cuda.current_device())
-    sk[:2].copy_(src)  # cross-device copy into staging
-    dummy.index_copy_(0, sidx[:2], sk[:2])  # the scatter kernel, as used in pushes
+    small = [torch.empty(512 << 10, dtype=torch.uint8, device=dev) for _ in range(8)]
+    # Run the real scatter at full chunk size so its temporaries (either pool, real size) get cached too.
+    dummy = torch.empty_like(sk)
+    sidx.copy_(torch.arange(n))
+    src = torch.zeros_like(sk, device=torch.cuda.current_device())
+    sk.copy_(src)  # cross-device copy into staging
+    dummy.index_copy_(0, sidx, sk)  # the scatter kernel, as used in pushes
     torch.cuda.synchronize(dev)
-    del reserve, dummy  # freed into our caching allocator's pool on dev, not back to the driver
+    del reserve, small, dummy, src  # freed into our caching allocator's pools on dev, not back to the driver
 
 
 def _peer(name):
