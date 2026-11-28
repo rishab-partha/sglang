@@ -57,6 +57,11 @@ class RemotePhases:
         self.refresh_load_file = os.environ.get("DDSERVE_REFRESH_LOAD_FILE")
         assert self.refresh_backlog_max is None or self.refresh_load_file, "DDSERVE_REFRESH_LOAD_FILE is required"
         self._refresh_backlog = (0.0, None)  # (read time, waiting_prefill_tokens or None if missing/stale)
+        # Per-server cap on refresh jobs in flight to the refresh server (unset = no cap). Local, immediate state, so
+        # two denoise servers cannot lock into opposite modes on one shared, stale signal (toolhi_seed1 D14).
+        cap = os.environ.get("DDSERVE_REFRESH_INFLIGHT_MAX")
+        self.refresh_inflight_max = int(cap) if cap is not None else None
+        self.refresh_inflight = 0  # scheduler thread only
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
@@ -70,6 +75,8 @@ class RemotePhases:
                 backlog = self._read_refresh_backlog()
                 if backlog is None or backlog > self.refresh_backlog_max:
                     return None  # refresh server busy (or its load unknown): refresh locally
+            if self.refresh_inflight_max is not None and self.refresh_inflight >= self.refresh_inflight_max:
+                return None
             return self.refresh_url
         if self.prompt_url is None:
             return None
@@ -113,6 +120,7 @@ class RemotePhases:
             req.ddserve_pending = True
             self.num_pending += 1
             self.prompt_tokens_inflight += job["prompt_tokens"]
+            self.refresh_inflight += kind == "refresh"
             if self.batch_dispatch and kind in self.batch_kinds:
                 groups.setdefault(job["url"], []).append((req, job))
             else:
@@ -127,6 +135,7 @@ class RemotePhases:
             self.num_pending -= 1
             req, seed, err, prompt_tokens = self._done.popleft()
             self.prompt_tokens_inflight -= prompt_tokens
+            self.refresh_inflight -= prompt_tokens == 0  # refresh jobs carry prompt_tokens=0 (dispatch)
             yield req, seed, err
 
     def _session(self):
