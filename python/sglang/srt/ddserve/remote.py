@@ -46,6 +46,9 @@ class RemotePhases:
         # Workload-aware size gate: prompts longer than this always prefill locally (0 = no upper bound), so a
         # long-context workload keeps its prefill on the denoise GPUs instead of queueing on one prompt server.
         self.remote_prompt_max = int(os.environ.get("DDSERVE_REMOTE_PROMPT_MAX", "0"))
+        # Refresh size gate, in context tokens (0 = no bound): longer refreshes run locally, so long-context
+        # sessions do not saturate the refresh server and stall every denoise GPU on it (mixhi D12, 2026-11-28).
+        self.remote_refresh_max = int(os.environ.get("DDSERVE_REMOTE_REFRESH_MAX", "0"))
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
@@ -53,6 +56,8 @@ class RemotePhases:
 
     def url_for(self, req):
         if len(req.output_ids) != 0:
+            if self.remote_refresh_max and (req.extend_end or 0) > self.remote_refresh_max:
+                return None
             return self.refresh_url
         if self.prompt_url is None:
             return None
