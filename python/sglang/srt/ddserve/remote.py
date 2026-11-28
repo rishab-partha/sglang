@@ -7,6 +7,7 @@ argmax next token). Until then the request is `ddserve_pending` and invisible to
 seed arrives it gets the same bookkeeping a local prefill-phase forward would have given it.
 """
 
+import json
 import logging
 import os
 import threading
@@ -49,6 +50,13 @@ class RemotePhases:
         # Refresh size gate, in context tokens (0 = no bound): longer refreshes run locally, so long-context
         # sessions do not saturate the refresh server and stall every denoise GPU on it (mixhi D12, 2026-11-28).
         self.remote_refresh_max = int(os.environ.get("DDSERVE_REMOTE_REFRESH_MAX", "0"))
+        # Load-adaptive refresh offload: refreshes go remote only while the refresh server's published prefill
+        # backlog (load_report.py file, in prompt tokens) is <= this; unset = always (D13). toolhi D13, 2026-11-28.
+        backlog_max = os.environ.get("DDSERVE_REFRESH_BACKLOG_MAX")
+        self.refresh_backlog_max = int(backlog_max) if backlog_max is not None else None
+        self.refresh_load_file = os.environ.get("DDSERVE_REFRESH_LOAD_FILE")
+        assert self.refresh_backlog_max is None or self.refresh_load_file, "DDSERVE_REFRESH_LOAD_FILE is required"
+        self._refresh_backlog = (0.0, None)  # (read time, waiting_prefill_tokens or None if missing/stale)
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
@@ -58,6 +66,10 @@ class RemotePhases:
         if len(req.output_ids) != 0:
             if self.remote_refresh_max and (req.extend_end or 0) > self.remote_refresh_max:
                 return None
+            if self.refresh_backlog_max is not None and self.refresh_url is not None:
+                backlog = self._read_refresh_backlog()
+                if backlog is None or backlog > self.refresh_backlog_max:
+                    return None  # refresh server busy (or its load unknown): refresh locally
             return self.refresh_url
         if self.prompt_url is None:
             return None
@@ -69,6 +81,20 @@ class RemotePhases:
         if self.remote_prompt_budget and self.prompt_tokens_inflight + n > self.remote_prompt_budget:
             return None  # prompt server backlog is full: overflow to the local GPU
         return self.prompt_url
+
+    def _read_refresh_backlog(self):
+        now = time.time()
+        t, val = self._refresh_backlog
+        if now - t < 0.01:  # Arbitrary; the writer publishes every 50 ms, url_for runs several times per pass.
+            return val
+        try:
+            with open(self.refresh_load_file) as f:
+                rec = json.load(f)
+            val = rec["waiting_prefill_tokens"] if now - rec["t"] < 1.0 else None  # Arbitrary staleness bound.
+        except (OSError, ValueError, KeyError):
+            val = None
+        self._refresh_backlog = (now, val)
+        return val
 
     def is_remote(self, req) -> bool:
         return self.url_for(req) is not None
