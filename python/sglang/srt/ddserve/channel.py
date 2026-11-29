@@ -14,6 +14,7 @@ output streamer then sends the seed back on the peer's .done socket instead of t
 import logging
 import os
 import pickle
+import time
 from array import array
 
 import zmq
@@ -77,7 +78,8 @@ class PhaseInbox:
             sock.connect(_path(peer, "done"))
         seed = int(req.output_ids[0]) if req.output_ids else None
         err = None if seed is not None else f"finished without output: {req.finished_reason!r}"
-        sock.send(pickle.dumps((cp["ddserve_job"], seed, err)))
+        # Wall-clock reply time: same host as the peer, so the peer's round trip can exclude its own pickup delay.
+        sock.send(pickle.dumps((cp["ddserve_job"], seed, err, time.time())))
 
 
 def is_job(req) -> bool:

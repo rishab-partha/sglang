@@ -70,9 +70,7 @@ class RemotePhases:
         if self.aimd is not None:
             self.refresh_inflight_max = None
         self.rcap = self.aimd[0] if self.aimd is not None else None
-        # Base round trip = min over the last 64 refreshes, not all-time: one fast sample (idle H, short context) ages out.
-        self.rtt_window = deque(maxlen=64)  # Arbitrary window; s; scheduler thread only, as are srtt / last_cut
-        self.rtt_min = None
+        self.rtt_min = None  # all-time min (a windowed min drifts up under sustained overload); s; scheduler thread only
         self.srtt = None
         self.last_cut = -1e9
         self.refresh_inflight = 0  # scheduler thread only
@@ -167,18 +165,20 @@ class RemotePhases:
         self.job_seq += 1
         job["id"] = f"{self.name}-{self.job_seq}"
         job["t_send"] = time.perf_counter()
+        job["t_send_wall"] = time.time()
         self.inflight[job["id"]] = (req, job)
         self.chan.send(self.phase_name[job["url"]], {
             "id": job["id"], "peer": self.name, "tokens": job["tokens"], "slots": job["slots"],
             "start": job["start"], "kind": job["kind"]})
 
     def _drain_channel(self):
-        for job_id, seed, err in self.chan.drain():
+        for job_id, seed, err, t_reply in self.chan.drain():
             entry = self.inflight.pop(job_id, None)
             if entry is None:  # duplicate reply
                 continue
             req, job = entry
-            self._finish(req, job, seed, None if err is None else RuntimeError(err), time.perf_counter() - job["t_send"])
+            # Send to the phase server's reply: the refresh server's latency without this server's pickup delay.
+            self._finish(req, job, seed, None if err is None else RuntimeError(err), t_reply - job["t_send_wall"])
 
     def _sweep_stale(self, now):
         if now - self._last_sweep < 10.0:  # Arbitrary scan period.
@@ -215,8 +215,7 @@ class RemotePhases:
     def _aimd_update(self, rtt):
         _, lo, hi, factor = self.aimd
         now = time.perf_counter()
-        self.rtt_window.append(rtt)
-        self.rtt_min = min(self.rtt_window)
+        self.rtt_min = rtt if self.rtt_min is None else min(self.rtt_min, rtt)
         self.srtt = rtt if self.srtt is None else self.srtt + 0.2 * (rtt - self.srtt)  # Arbitrary EWMA weight.
         if self.srtt <= factor * self.rtt_min:
             self.rcap = min(hi, self.rcap + 1.0 / self.rcap)
