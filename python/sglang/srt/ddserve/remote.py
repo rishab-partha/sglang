@@ -194,7 +194,8 @@ class RemotePhases:
                  None if self.rcap is None else (round(self.rcap, 1), round(self.rtt_min or 0, 3)))
         # Reaching idle is logged at once: an idle server runs no further passes, so a deferred line could miss shutdown.
         idle = state[:4] == (0, 0, 0, 0)
-        if state != self._last_state and (idle or now - self._last_state_log >= 5.0):
+        became_idle = idle and (self._last_state is None or self._last_state[:4] != (0, 0, 0, 0))
+        if state != self._last_state and (became_idle or now - self._last_state_log >= 5.0):
             self._last_state, self._last_state_log = state, now
             aimd = "" if self.rcap is None else f" rcap={self.rcap:.2f} srtt_ms={1e3 * (self.srtt or 0):.1f} rtt_min_ms={1e3 * (self.rtt_min or 0):.1f}"
             logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state[:5] + aimd)
