@@ -70,7 +70,9 @@ class RemotePhases:
         if self.aimd is not None:
             self.refresh_inflight_max = None
         self.rcap = self.aimd[0] if self.aimd is not None else None
-        self.rtt_min = None  # s; scheduler thread only, as are srtt / last_cut
+        # Base round trip = min over the last 64 refreshes, not all-time: one fast sample (idle H, short context) ages out.
+        self.rtt_window = deque(maxlen=64)  # Arbitrary window; s; scheduler thread only, as are srtt / last_cut
+        self.rtt_min = None
         self.srtt = None
         self.last_cut = -1e9
         self.refresh_inflight = 0  # scheduler thread only
@@ -188,11 +190,12 @@ class RemotePhases:
 
     def _log_state(self, now):
         """One line whenever the in-flight state changed, at most every 5 s; the run's last line is its end state."""
-        state = (len(self.inflight), self.num_pending, self.refresh_inflight, self.prompt_tokens_inflight, self.stats["errors"])
+        state = (len(self.inflight), self.num_pending, self.refresh_inflight, self.prompt_tokens_inflight, self.stats["errors"],
+                 None if self.rcap is None else (round(self.rcap, 1), round(self.rtt_min or 0, 3)))
         if state != self._last_state and now - self._last_state_log >= 5.0:
             self._last_state, self._last_state_log = state, now
             aimd = "" if self.rcap is None else f" rcap={self.rcap:.2f} srtt_ms={1e3 * (self.srtt or 0):.1f} rtt_min_ms={1e3 * (self.rtt_min or 0):.1f}"
-            logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state + aimd)
+            logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state[:5] + aimd)
 
     def pop_done(self):
         if self.chan is not None:
@@ -212,7 +215,8 @@ class RemotePhases:
     def _aimd_update(self, rtt):
         _, lo, hi, factor = self.aimd
         now = time.perf_counter()
-        self.rtt_min = rtt if self.rtt_min is None else min(self.rtt_min, rtt)
+        self.rtt_window.append(rtt)
+        self.rtt_min = min(self.rtt_window)
         self.srtt = rtt if self.srtt is None else self.srtt + 0.2 * (rtt - self.srtt)  # Arbitrary EWMA weight.
         if self.srtt <= factor * self.rtt_min:
             self.rcap = min(hi, self.rcap + 1.0 / self.rcap)
