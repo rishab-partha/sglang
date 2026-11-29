@@ -62,6 +62,17 @@ class RemotePhases:
         # two denoise servers cannot lock into opposite modes on one shared, stale signal (toolhi_seed1 D14).
         cap = os.environ.get("DDSERVE_REFRESH_INFLIGHT_MAX")
         self.refresh_inflight_max = int(cap) if cap is not None else None
+        # AIMD refresh cap (DDSERVE_REFRESH_AIMD="init,min,max,factor"): replaces the fixed cap with one that grows by
+        # 1/cap per refresh whose smoothed round trip stays within factor x the smallest seen, and halves (at most once
+        # per smoothed round trip) otherwise. Only this server's own round trips feed it, never a shared signal.
+        aimd = os.environ.get("DDSERVE_REFRESH_AIMD")
+        self.aimd = tuple(float(x) for x in aimd.split(",")) if aimd else None
+        if self.aimd is not None:
+            self.refresh_inflight_max = None
+        self.rcap = self.aimd[0] if self.aimd is not None else None
+        self.rtt_min = None  # s; scheduler thread only, as are srtt / last_cut
+        self.srtt = None
+        self.last_cut = -1e9
         self.refresh_inflight = 0  # scheduler thread only
         self.prompt_tokens_inflight = 0  # scheduler thread only
         # Direct channel (DDSERVE_CHANNEL=zmq): jobs go to phase/hybrid servers by name over ZMQ, not HTTP.
@@ -92,6 +103,8 @@ class RemotePhases:
                 if backlog is None or backlog > self.refresh_backlog_max:
                     return None  # refresh server busy (or its load unknown): refresh locally
             if self.refresh_inflight_max is not None and self.refresh_inflight >= self.refresh_inflight_max:
+                return None
+            if self.rcap is not None and self.refresh_inflight >= max(1, int(self.rcap)):
                 return None
             return self.refresh_url
         if self.prompt_url is None:
@@ -178,7 +191,8 @@ class RemotePhases:
         state = (len(self.inflight), self.num_pending, self.refresh_inflight, self.prompt_tokens_inflight, self.stats["errors"])
         if state != self._last_state and now - self._last_state_log >= 5.0:
             self._last_state, self._last_state_log = state, now
-            logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state)
+            aimd = "" if self.rcap is None else f" rcap={self.rcap:.2f} srtt_ms={1e3 * (self.srtt or 0):.1f} rtt_min_ms={1e3 * (self.rtt_min or 0):.1f}"
+            logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state + aimd)
 
     def pop_done(self):
         if self.chan is not None:
@@ -188,10 +202,23 @@ class RemotePhases:
             self._log_state(now)
         while self._done:
             self.num_pending -= 1
-            req, seed, err, prompt_tokens = self._done.popleft()
+            req, seed, err, prompt_tokens, dt = self._done.popleft()
             self.prompt_tokens_inflight -= prompt_tokens
             self.refresh_inflight -= prompt_tokens == 0  # refresh jobs carry prompt_tokens=0 (dispatch)
+            if self.aimd is not None and prompt_tokens == 0 and err is None:
+                self._aimd_update(dt)
             yield req, seed, err
+
+    def _aimd_update(self, rtt):
+        _, lo, hi, factor = self.aimd
+        now = time.perf_counter()
+        self.rtt_min = rtt if self.rtt_min is None else min(self.rtt_min, rtt)
+        self.srtt = rtt if self.srtt is None else self.srtt + 0.2 * (rtt - self.srtt)  # Arbitrary EWMA weight.
+        if self.srtt <= factor * self.rtt_min:
+            self.rcap = min(hi, self.rcap + 1.0 / self.rcap)
+        elif now - self.last_cut >= self.srtt:
+            self.rcap = max(lo, self.rcap / 2.0)
+            self.last_cut = now
 
     def _session(self):
         s = getattr(self._local, "session", None)
@@ -232,7 +259,7 @@ class RemotePhases:
         else:
             self.stats["errors"] += 1
             logger.error(f"ddserve {job['kind']} job for {req.rid} failed: {err!r}")
-        self._done.append((req, seed, err, job["prompt_tokens"]))
+        self._done.append((req, seed, err, job["prompt_tokens"], dt))
 
     def _run_job(self, req, job):
         t0 = time.perf_counter()
