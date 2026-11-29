@@ -62,12 +62,41 @@ class RemotePhases:
         cap = os.environ.get("DDSERVE_REFRESH_INFLIGHT_MAX")
         self.refresh_inflight_max = int(cap) if cap is not None else None
         self.refresh_inflight = 0  # scheduler thread only
+        # Role switching: DDSERVE_MODE_FILE holds {"mode": "remote" | "local"}, written by a controller. In "local" mode
+        # url_for sends nothing out, so this server runs colocated (prompt + refresh on its own GPU) and the hybrid
+        # gets no jobs. Latched once per scheduling pass (begin_pass), so the remote pass and the local pass of one
+        # get_new_batch see the same mode. Jobs already in flight finish remotely. Missing/unreadable file = "remote".
+        self.mode_file = os.environ.get("DDSERVE_MODE_FILE") or None
+        self.local_mode = False
+        self._mode_read_t = 0.0
+        self.stats["mode_switches"] = 0
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
                     f"refresh={self.refresh_url} warm={self.warm_url}")
 
+    def begin_pass(self):
+        """Latch the role-switching mode for this scheduling pass (scheduler thread)."""
+        if self.mode_file is None:
+            return
+        now = time.time()
+        if now - self._mode_read_t < 0.01:  # Arbitrary; a pass is >= several ms, and a switch need not be faster.
+            return
+        self._mode_read_t = now
+        try:
+            with open(self.mode_file) as f:
+                local = json.load(f).get("mode") == "local"
+        except (OSError, ValueError, AttributeError):
+            local = False
+        if local != self.local_mode:
+            self.stats["mode_switches"] += 1
+            logger.info(f"ddserve {self.name}: mode -> {'local' if local else 'remote'} "
+                        f"(in flight: {self.num_pending} jobs)")
+        self.local_mode = local
+
     def url_for(self, req):
+        if self.local_mode:
+            return None
         if len(req.output_ids) != 0:
             if self.remote_refresh_max and (req.extend_end or 0) > self.remote_refresh_max:
                 return None

@@ -70,6 +70,7 @@ class SchedulerDllmMixin:
                 req_to_token_pool=self.req_to_token_pool,
             )
         self._ddserve_collect_done()
+        self.ddserve.begin_pass()
         self.dllm_manager.init_next_round()
         self._ddserve_dispatch_remote(running_batch)
         # Prompts kept local (D5/D6: short or over the remote budget) need the same KV admission control.
