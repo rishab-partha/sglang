@@ -70,6 +70,11 @@ class RemotePhases:
         self.inflight = {}  # job id -> (req, job); scheduler thread only
         self.job_seq = 0  # scheduler thread only
         self.chan = channel.DenoiseChannel(self.name) if channel.ENABLED else None
+        # A channel job has no HTTP timeout; one never answered would hold its cap slot and budget forever.
+        self.chan_timeout_s = float(os.environ.get("DDSERVE_CHANNEL_TIMEOUT_S", "300"))  # Arbitrary; HTTP used 1800.
+        self._last_sweep = 0.0
+        self._last_state = None
+        self._last_state_log = 0.0
         if self.chan is not None:
             for url, nm in self.phase_name.items():
                 if url is not None and nm is None:
@@ -160,9 +165,27 @@ class RemotePhases:
             req, job = entry
             self._finish(req, job, seed, None if err is None else RuntimeError(err), time.perf_counter() - job["t_send"])
 
+    def _sweep_stale(self, now):
+        if now - self._last_sweep < 10.0:  # Arbitrary scan period.
+            return
+        self._last_sweep = now
+        for job_id in [j for j, (_, job) in self.inflight.items() if now - job["t_send"] > self.chan_timeout_s]:
+            req, job = self.inflight.pop(job_id)
+            self._finish(req, job, None, TimeoutError(f"channel job {job_id} unanswered for {self.chan_timeout_s:.0f} s"), 0.0)
+
+    def _log_state(self, now):
+        """One line whenever the in-flight state changed, at most every 5 s; the run's last line is its end state."""
+        state = (len(self.inflight), self.num_pending, self.refresh_inflight, self.prompt_tokens_inflight, self.stats["errors"])
+        if state != self._last_state and now - self._last_state_log >= 5.0:
+            self._last_state, self._last_state_log = state, now
+            logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state)
+
     def pop_done(self):
         if self.chan is not None:
             self._drain_channel()
+            now = time.perf_counter()
+            self._sweep_stale(now)
+            self._log_state(now)
         while self._done:
             self.num_pending -= 1
             req, seed, err, prompt_tokens = self._done.popleft()
