@@ -176,22 +176,24 @@ class RemotePhases:
     def _log_state(self, now):
         """One line whenever the in-flight state changed, at most every 5 s; the run's last line is its end state."""
         state = (len(self.inflight), self.num_pending, self.refresh_inflight, self.prompt_tokens_inflight, self.stats["errors"])
-        if state != self._last_state and now - self._last_state_log >= 5.0:
+        # Reaching idle is logged at once: an idle server runs no further passes, so a deferred line could miss shutdown.
+        idle = state[:4] == (0, 0, 0, 0)
+        if state != self._last_state and (idle or now - self._last_state_log >= 5.0):
             self._last_state, self._last_state_log = state, now
             logger.info("ddserve channel state: inflight=%d pending=%d refresh_inflight=%d prompt_tokens_inflight=%d errors=%d" % state)
 
     def pop_done(self):
         if self.chan is not None:
             self._drain_channel()
-            now = time.perf_counter()
-            self._sweep_stale(now)
-            self._log_state(now)
+            self._sweep_stale(time.perf_counter())
         while self._done:
             self.num_pending -= 1
             req, seed, err, prompt_tokens = self._done.popleft()
             self.prompt_tokens_inflight -= prompt_tokens
             self.refresh_inflight -= prompt_tokens == 0  # refresh jobs carry prompt_tokens=0 (dispatch)
             yield req, seed, err
+        if self.chan is not None:  # after settling, so the line reflects this pass's completions
+            self._log_state(time.perf_counter())
 
     def _session(self):
         s = getattr(self._local, "session", None)
