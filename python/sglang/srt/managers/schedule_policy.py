@@ -794,6 +794,19 @@ class PrefillAdder:
 
         return AddReqResult.OTHER
 
+    def enable_dllm_multiblock_prefill(self):
+        """ddserve denoise server, block-aligned path: a prefill-phase request that is sent out takes all of its
+        committed whole blocks in one pass (the job server encodes them); the pass token budget is the input budget."""
+        self.dllm_multiblock_prefill = True
+        self.rem_dllm_tokens = self.rem_input_tokens
+
+    def _dllm_multiblock_len(self, req: Req, prefix_len: int):
+        """Extend length up to the last whole committed block, or None when multiblock prefill does not apply."""
+        if not (getattr(self, "dllm_multiblock_prefill", False) and req.is_dllm_prefill()):
+            return None
+        committed = len(req.origin_input_ids) + len(req.output_ids)
+        return max(0, committed // self.dllm_block_size * self.dllm_block_size - prefix_len)
+
     def _init_dllm_meta(self, dllm_config: DllmConfig):
         self.dllm_block_size = dllm_config.block_size
         max_running_reqs = dllm_config.max_running_requests
@@ -1076,13 +1089,15 @@ class PrefillAdder:
     def _get_dllm_remain_tokens(self, req: Optional[Req] = None) -> int:
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
         if not (
-            self.dllm_config.requires_separate_context_encoding
+            (self.dllm_config.requires_separate_context_encoding or getattr(self, "dllm_multiblock_prefill", False))
             and req is not None
             and req.is_dllm_prefill()
         ):
             _rem_tokens = min(_rem_tokens, self.dllm_block_size)
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
+        if getattr(self, "dllm_multiblock_prefill", False):
+            _rem_tokens = _rem_tokens // self.dllm_block_size * self.dllm_block_size  # passes stay block-aligned
 
         if self.dllm_config.requires_separate_context_encoding:
             _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
@@ -1105,11 +1120,9 @@ class PrefillAdder:
                 limit = min(limit, self.dllm_block_size)
             trunc_len = min(limit, remaining)
         else:
-            trunc_len = (
-                min(self.rem_dllm_tokens, self.dllm_block_size)
-                // self.page_size
-                * self.page_size
-            )
+            multi = self._dllm_multiblock_len(req, prefix_len)
+            cap = self.dllm_block_size if multi is None else multi
+            trunc_len = min(self.rem_dllm_tokens, cap) // self.page_size * self.page_size
 
         return trunc_len
 
@@ -1171,6 +1184,9 @@ class PrefillAdder:
 
         # Truncate input length to available tokens and update request metadata
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        multi = self._dllm_multiblock_len(req, req.prefix_len)
+        if multi is not None:
+            cand_extend_input_len = min(cand_extend_input_len, multi)
         if (
             self.dllm_config.requires_separate_context_encoding
             and req.is_dllm_prefill()

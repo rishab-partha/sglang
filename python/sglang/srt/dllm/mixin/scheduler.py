@@ -102,13 +102,20 @@ class SchedulerDllmMixin:
             route=self.ddserve.is_remote, reclaimable=self.tree_cache.evictable_size()
         )
         mgr.decode_disabled = True
+        # Block-aligned path (refresh_resolved_blocks): one job carries every committed block of the request, not
+        # the single block a local pass would encode (the job server encodes them block by block itself).
+        self._ddserve_multiblock = self.dllm_config.refresh_resolved_blocks
         try:
             batch = self._get_new_batch_dllm_local(running_batch)
         finally:
             mgr.prefill_filter, mgr.decode_disabled = None, False
+            self._ddserve_multiblock = False
         if batch is None:
             return
-        assert not batch.forward_mode.is_dllm_extend(), "ddserve remote pass built a denoise batch"
+        # Separate-context-encoding path: prefill-phase batches are EXTEND. Block-aligned path: they are DLLM_EXTEND
+        # passes over committed blocks only (decode is disabled for this pass).
+        assert self.dllm_config.refresh_resolved_blocks or not batch.forward_mode.is_dllm_extend(), (
+            "ddserve remote pass built a denoise batch")
         self.ddserve.dispatch(batch)
         mgr.staging_queue = [req for req in mgr.staging_queue if not req.ddserve_pending]
 
@@ -152,8 +159,9 @@ class SchedulerDllmMixin:
                 self._finish_dllm_request_if_needed(req)
                 self.output_streamer.stream_output([req], False)
                 continue
-            # Same state FastDiffuser.run leaves after a local causal pass.
-            req.dllm_algo_state = {"seed": seed, "started": False, "steps": 0}
+            # Same state FastDiffuser.run leaves after a local causal pass; the block-aligned path takes no seed.
+            req.dllm_algo_state = (
+                None if self.dllm_config.refresh_resolved_blocks else {"seed": seed, "started": False, "steps": 0})
             self.finish_dllm_forward(req)
             self.dllm_manager.staging_queue.append(req)
 
@@ -302,13 +310,15 @@ class SchedulerDllmMixin:
                     req.extend_end - block_size : req.extend_end
                 ] = array("q", next_token_ids)
 
-                len_input = len(req.origin_input_ids)
+                # New tokens are the ones past everything already committed (prompt + output): a refresh pass
+                # re-encodes a committed block (refresh_resolved_blocks) and must add none.
+                committed = len(req.origin_input_ids) + len(req.output_ids)
                 len_fill = req.extend_end
-                if len_fill <= len_input:
+                if len_fill <= committed:
                     continue
 
-                if len_fill - len(next_token_ids) < len_input:
-                    next_token_ids = next_token_ids[len_input - len_fill :]
+                if len_fill - len(next_token_ids) < committed:
+                    next_token_ids = next_token_ids[committed - len_fill :]
 
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
@@ -317,6 +327,8 @@ class SchedulerDllmMixin:
                 if req.finished():
                     self.dllm_manager.denoise_sched.observe_finish(req)
 
+            if self.dllm_config.refresh_resolved_blocks and ddserve_role() == "hybrid":
+                self._ddserve_finish_block_jobs(batch)
             self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -350,6 +362,29 @@ class SchedulerDllmMixin:
             self._finish_dllm_request_if_needed(req)
         self.output_streamer.stream_output(jobs, False)
 
+    def _ddserve_finish_block_jobs(self: Scheduler, batch: ScheduleBatch) -> None:
+        """Hybrid role, block-aligned path: a peer's job (prompt or refresh) is done once its last committed block
+        is encoded (job tokens end on a block boundary). Push its KV into the peer pool and retire it without
+        denoising; the one output token is a placeholder (the peer takes no seed on this path)."""
+        jobs = [
+            r for r in batch.reqs
+            if (r.sampling_params.custom_params or {}).get("ddserve_peer")
+            and not r.finished() and r.extend_end >= len(r.origin_input_ids)
+        ]
+        if not jobs:
+            return
+        from types import SimpleNamespace
+
+        from sglang.srt.ddserve.kv_ipc import push_batch
+
+        push_batch(SimpleNamespace(reqs=jobs, chunked_req=None), self.token_to_kv_pool_allocator, self.req_to_token_pool)
+        for req in jobs:
+            req.output_ids.append(0)
+            req.update_finish_state(new_accepted_len=1)
+            if not req.finished():
+                req.finish_outside_step(FINISH_LENGTH(length=1))
+            self._finish_dllm_request_if_needed(req)
+
     def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
         if (
             not req.finished()
@@ -358,6 +393,8 @@ class SchedulerDllmMixin:
             req.finish_outside_step(FINISH_LENGTH(length=len(req.output_ids)))
 
         if req.finished():
+            if self.dllm_config.refresh_resolved_blocks and not req.is_dllm_prefill() and not req.dllm_incomplete_ids:
+                self._drop_resolved_block_kv(req)  # never cache KV that the refresh would have replaced
             self.request_retirer.release(
                 req,
                 checkpoint=not self.dllm_config.requires_separate_context_encoding
@@ -387,6 +424,21 @@ class SchedulerDllmMixin:
         req.extend_end = context_len
         self.stash_chunked_request(req)
 
+    def _drop_resolved_block_kv(self: Scheduler, req: Req) -> None:
+        """refresh_resolved_blocks: free the just-resolved block's KV and shorten the row to its start, so the
+        block is re-encoded by a prefill-phase pass (its committed tokens are already in output_ids)."""
+        context_len = req.extend_end - self.dllm_config.block_size
+        assert req.kv is not None and req.kv.req_pool_idx is not None and context_len >= 0
+        page_size = self.token_to_kv_pool_allocator.page_size
+        free_start = -(-context_len // page_size) * page_size
+        allocated_len = req.kv.kv_allocated_len
+        if free_start < allocated_len:
+            slots = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, free_start:allocated_len]
+            self.token_to_kv_pool_allocator.free_segment(slots, start_pos=free_start)
+        req.kv.set_row_len(context_len)
+        assert req.kv.max_evicted_seqlen <= context_len
+        req.extend_end = context_len
+
     def finish_dllm_forward(self: Scheduler, req: Req) -> None:
         """Commit or discard KV after one scheduler-visible dLLM forward."""
         fdfo_mode = self.dllm_config.first_done_first_out_mode
@@ -397,6 +449,9 @@ class SchedulerDllmMixin:
             self.stash_chunked_request(req)
         elif self.dllm_config.requires_separate_context_encoding:
             self._stash_dllm_context(req)
+        elif self.dllm_config.refresh_resolved_blocks:
+            self._drop_resolved_block_kv(req)
+            self.stash_chunked_request(req)
         else:
             # The row stays with the request between blocks: a later abort
             # releases its KV and tree lock through it.
@@ -436,7 +491,7 @@ class SchedulerDllmMixin:
         self: Scheduler, running_bs: int, running_batch: ScheduleBatch
     ) -> PrefillAdder:
         """Create a prefill adder configured for DLLM scheduling."""
-        return PrefillAdder(
+        adder = PrefillAdder(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
@@ -450,6 +505,9 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
             request_retirer=self.request_retirer,
         )
+        if getattr(self, "_ddserve_multiblock", False):
+            adder.enable_dllm_multiblock_prefill()
+        return adder
 
     def _process_dllm_batches(
         self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch

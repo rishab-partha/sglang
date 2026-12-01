@@ -19,6 +19,7 @@ class DllmConfig:
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
         retains_causal_prefix: bool = False,
+        refresh_resolved_blocks: bool = False,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -29,6 +30,7 @@ class DllmConfig:
         self.requires_separate_context_encoding = requires_separate_context_encoding
         self.capture_input_preparation = capture_input_preparation
         self.retains_causal_prefix = retains_causal_prefix
+        self.refresh_resolved_blocks = refresh_resolved_blocks
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
 
@@ -196,6 +198,7 @@ class DllmConfig:
                 and algorithm_config.get("capture_input_preparation", True)
             ),
             retains_causal_prefix=algorithm_cls.retains_causal_prefix,
+            refresh_resolved_blocks=algorithm_cls.refresh_resolved_blocks,
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
         )
