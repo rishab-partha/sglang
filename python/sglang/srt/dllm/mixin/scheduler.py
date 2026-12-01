@@ -162,6 +162,10 @@ class SchedulerDllmMixin:
             # Same state FastDiffuser.run leaves after a local causal pass; the block-aligned path takes no seed.
             req.dllm_algo_state = (
                 None if self.dllm_config.refresh_resolved_blocks else {"seed": seed, "started": False, "steps": 0})
+            if self.dllm_config.refresh_resolved_blocks:
+                # One job covered every whole block up to extend_end, but the block offset (the forward positions)
+                # advanced once per pass; put it on the last encoded block so the next canvas starts at extend_end.
+                req.dllm_block_offset = req.extend_end - self.dllm_config.block_size
             self.finish_dllm_forward(req)
             self.dllm_manager.staging_queue.append(req)
 
