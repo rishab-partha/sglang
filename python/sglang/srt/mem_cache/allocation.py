@@ -359,7 +359,8 @@ def alloc_for_extend(
 
     reuse_kv = None
     if batch.is_dllm():
-        reuse_kv = [r.kv.holds_kv and bool(r.dllm_incomplete_ids) for r in batch.reqs]
+        # FDFO: an unresolved block keeps its slots; refresh_resolved_blocks: a resolved block is re-encoded in place.
+        reuse_kv = [r.kv.holds_kv and (bool(r.dllm_incomplete_ids) or r.dllm_refresh_in_place) for r in batch.reqs]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -561,7 +562,7 @@ def _alloc_extend_loc_with_kv_reuse(
             continue
         prefix_len = int(prefix_lens_cpu[i])
         extend_len = int(extend_lens_cpu[i])
-        retained_len = len(req.dllm_incomplete_ids)
+        retained_len = len(req.dllm_incomplete_ids) or (req.dllm_config.block_size if req.dllm_refresh_in_place else 0)
         if extend_len != retained_len:
             raise RuntimeError("dLLM FDFO retained KV must be reused as a full block.")
         if prefix_len + extend_len > req.kv.kv_allocated_len:

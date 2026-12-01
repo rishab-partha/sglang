@@ -394,7 +394,12 @@ class SchedulerDllmMixin:
 
         if req.finished():
             if self.dllm_config.refresh_resolved_blocks and not req.is_dllm_prefill() and not req.dllm_incomplete_ids:
-                self._drop_resolved_block_kv(req)  # never cache KV that the refresh would have replaced
+                # Never cache KV that the refresh would have replaced. A first block with no whole block before it
+                # cannot be shortened to an empty row (release requires a held row), so it is just not cached.
+                if req.extend_end > self.dllm_config.block_size:
+                    self._drop_resolved_block_kv(req)
+                else:
+                    req.skip_radix_cache_insert = True
             self.request_retirer.release(
                 req,
                 checkpoint=not self.dllm_config.requires_separate_context_encoding
@@ -446,12 +451,16 @@ class SchedulerDllmMixin:
             return
 
         if req.is_dllm_prefill():
+            req.dllm_refresh_in_place = False
             self.stash_chunked_request(req)
         elif self.dllm_config.requires_separate_context_encoding:
             self._stash_dllm_context(req)
         elif self.dllm_config.refresh_resolved_blocks:
-            self._drop_resolved_block_kv(req)
-            self.stash_chunked_request(req)
+            # Leave the resolved block's slots allocated and uncommitted to the tree (as for an unresolved FDFO
+            # block): the next pass of this request is a prefill-phase pass over the block's committed tokens that
+            # rewrites the same slots, and only then is the row checkpointed (is_dllm_prefill branch above).
+            req.dllm_refresh_in_place = True
+            return
         else:
             # The row stays with the request between blocks: a later abort
             # releases its KV and tree lock through it.

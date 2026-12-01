@@ -34,6 +34,8 @@ class ReqDllmMixin:
     def reset_dllm_progress(self: Req):
         self.dllm_initialized = False
         self.dllm_incomplete_ids = array("q")
+        # refresh_resolved_blocks: the resolved block's slots are kept for its in-place re-encode pass.
+        self.dllm_refresh_in_place = False
         self.dllm_algo_state = None
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
@@ -111,10 +113,12 @@ class ReqDllmMixin:
             if self.dllm_initialized:
                 self.full_untruncated_fill_ids.extend([0] * self.dllm_config.block_size)
         else:
+            # The offset sets the forward positions; an in-place refresh pass re-encodes the block it already
+            # points at (refresh_resolved_blocks), so it must not advance.
             self.dllm_block_offset = (
                 0
                 if not self.dllm_initialized
-                else self.dllm_block_offset + self.dllm_config.block_size
+                else self.dllm_block_offset + (0 if self.dllm_refresh_in_place else self.dllm_config.block_size)
             )
             self.full_untruncated_fill_ids = (
                 self.origin_input_ids
