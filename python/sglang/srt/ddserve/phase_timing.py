@@ -42,9 +42,11 @@ class PhaseTimer:
         self.remote = None  # RemotePhases of a denoise server, for its remote wait stats
 
     def _kind(self, req):
+        cp = req.sampling_params.custom_params or {}
         if self.role == "phase":
-            cp = req.sampling_params.custom_params or {}
             return cp.get("ddserve_kind", "warm")
+        if cp.get("ddserve_kind"):  # a peer's job on a hybrid server: its own label (a refresh job has no output)
+            return "job_" + cp["ddserve_kind"]
         return "prompt" if len(req.output_ids) == 0 else "refresh"
 
     @staticmethod
@@ -59,11 +61,17 @@ class PhaseTimer:
 
     def record(self, batch, seconds):
         mode = batch.forward_mode
-        if mode.is_dllm_extend():
+        # Block-aligned dLLM path (SDAR): prefill-phase passes (prompt blocks, refresh re-encodes) are DLLM_EXTEND
+        # too; a dLLM batch is all-prefill or all-denoise, so the first request tells which.
+        if mode.is_dllm_extend() and batch.reqs and batch.reqs[0].is_dllm() and batch.reqs[0].is_dllm_prefill():
+            mode_is_prefill = True
+        else:
+            mode_is_prefill = False
+        if mode.is_dllm_extend() and not mode_is_prefill:
             self.busy["denoise"] += seconds
             self.batches["denoise"] += 1
             self.tokens["denoise"] += len(batch.reqs)
-        elif mode.is_extend_or_draft_extend_or_mixed():
+        elif mode_is_prefill or mode.is_extend_or_draft_extend_or_mixed():
             split = defaultdict(int)
             for req in batch.reqs:
                 split[self._kind(req)] += self._extend_tokens(req)
