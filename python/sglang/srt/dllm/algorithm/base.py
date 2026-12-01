@@ -96,6 +96,10 @@ class DllmAlgorithm:
         forward_batch: ForwardBatch,
         algo_states: Optional[List[Any]] = None,
     ) -> DllmRunOutput:
+        if not forward_batch.forward_mode.is_dllm_extend():
+            # block_causal_prefill: a context-only EXTEND pass over committed blocks, nothing to denoise.
+            out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+            return out.logits_output, [], None, None, out.can_run_graph
         if self.fdfo:
             return self._run_fdfo(model_runner, forward_batch, algo_states)
         return self._run_sync(model_runner, forward_batch)

@@ -214,6 +214,10 @@ class SchedulerDllmMixin:
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
+        if self.dllm_config.block_causal_prefill and not batch.forward_mode.is_dllm_extend():
+            self._finish_block_causal_prefill(batch, result)
+            return
+
         if (
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()
@@ -342,6 +346,24 @@ class SchedulerDllmMixin:
             self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
             self.token_to_kv_pool_allocator.free_group_end()
 
+        self.metrics_reporter.report_prefill_stats(
+            batch=batch,
+            prefill_stats=batch.prefill_stats,
+            can_run_cuda_graph=result.can_run_cuda_graph,
+            dp_cooperation_info=batch.dp_cooperation_info,
+        )
+
+    def _finish_block_causal_prefill(self: Scheduler, batch: ScheduleBatch, result: GenerationBatchResult) -> None:
+        """block_causal_prefill: one EXTEND pass encoded every whole committed block up to extend_end. It commits no
+        tokens; the block offset (forward positions) moves to the last encoded block, as after a multi-block job."""
+        self.token_to_kv_pool_allocator.free_group_begin()
+        jobs = self._ddserve_finish_block_jobs(batch) if ddserve_role() == "hybrid" else []
+        for req in batch.reqs:
+            if not any(req is j for j in jobs):
+                req.dllm_block_offset = req.extend_end - self.dllm_config.block_size
+        if jobs:
+            self.output_streamer.stream_output(jobs, False)
+        self.token_to_kv_pool_allocator.free_group_end()
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
             prefill_stats=batch.prefill_stats,
@@ -539,6 +561,8 @@ class SchedulerDllmMixin:
         # Try prefill batch first
         prefill_reqs = self.dllm_manager.get_prefill_requests()
         if prefill_reqs:
+            if self.dllm_config.block_causal_prefill:
+                adder.enable_dllm_multiblock_prefill()
             self._process_batch_by_phase(
                 adder,
                 prefill_reqs,
@@ -548,7 +572,7 @@ class SchedulerDllmMixin:
             )
             return (
                 ForwardMode.EXTEND
-                if self.dllm_config.requires_separate_context_encoding
+                if self.dllm_config.requires_separate_context_encoding or self.dllm_config.block_causal_prefill
                 else ForwardMode.DLLM_EXTEND
             )
         else:
@@ -583,10 +607,14 @@ class SchedulerDllmMixin:
             if not reqs:
                 continue
             if kind == "prefill":
+                if self.dllm_config.block_causal_prefill:
+                    adder.enable_dllm_multiblock_prefill()
                 self._process_batch_by_phase(
                     adder, reqs, DllmReqPhase.STAGING_PREFILL, DllmReqPhase.INCOMING_PREFILL,
                     running_batch=running_batch,
                 )
+                if self.dllm_config.block_causal_prefill and not adder.can_run_list:
+                    adder.disable_dllm_multiblock_prefill()
             else:
                 self._process_batch_by_phase(
                     adder, reqs, DllmReqPhase.STAGING_DECODE, DllmReqPhase.INCOMING_DECODE,
@@ -594,7 +622,9 @@ class SchedulerDllmMixin:
                 )
             if adder.can_run_list:
                 self.ddserve_share.start(kind)
-                if kind == "decode" or not self.dllm_config.requires_separate_context_encoding:
+                if kind == "decode" or not (
+                    self.dllm_config.requires_separate_context_encoding or self.dllm_config.block_causal_prefill
+                ):
                     return ForwardMode.DLLM_EXTEND
                 return ForwardMode.EXTEND
             # A prompt that does not fit marks the batch full; a denoise block may still fit.

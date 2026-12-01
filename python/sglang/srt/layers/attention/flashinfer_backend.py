@@ -1171,6 +1171,16 @@ class FlashInferAttnBackend(AttentionBackend):
                 False,
                 swa_out_cache_loc=swa_out_cache_loc,
             )
+        elif forward_batch.dllm_block_causal:
+            self.indices_updater_prefill.update_dllm_block_causal(
+                forward_batch,
+                prefill_wrapper=self.prefill_wrappers_paged[0],
+                block_size=self.dllm_config.block_size,
+            )
+            # Paged and non-causal per block: the extend KV is written before the paged pass reads it.
+            self.forward_metadata = PrefillMetadata(
+                self.prefill_wrappers_paged, False, False
+            )
         else:
             prefix_lens = forward_batch.extend_prefix_lens
 
@@ -2189,6 +2199,78 @@ class FlashInferIndicesUpdaterPrefill:
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
             plan=plan,
+        )
+
+    def update_dllm_block_causal(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        prefill_wrapper: BatchPrefillWithPagedKVCacheWrapper,
+        block_size: int,
+    ):
+        """Block-causal attention for a dLLM context pass over whole blocks: each block is planned as its own
+        query segment that reads the request's KV up to the block's end, non-causally. A block sees its prefix
+        and itself bidirectionally and no later block, as in one DLLM_EXTEND pass per block."""
+        assert self.sliding_window_size is None or self.sliding_window_size <= 0, (
+            "block-causal prefill does not support sliding-window attention"
+        )
+        bs = forward_batch.batch_size
+        device = forward_batch.req_pool_indices.device
+        prefix_cpu = forward_batch.extend_prefix_lens_cpu
+        extend_cpu = forward_batch.extend_seq_lens_cpu
+        seq_cpu = [p + e for p, e in zip(prefix_cpu, extend_cpu)]
+
+        kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device=device)
+        kv_indptr[1:] = torch.cumsum(forward_batch.seq_lens[:bs], dim=0)
+        kv_indices = torch.empty(sum(seq_cpu) + 256, dtype=torch.int32, device=device)
+        self.attn_backend.runner_ids.pack_read_stream(
+            forward_batch.iteration_ids,
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            seq_lens=forward_batch.seq_lens[:bs],
+            indptr=kv_indptr,
+            out=kv_indices,
+            kind=IdSpaceKind.FULL,
+        )
+
+        block_kv_lens, block_row_starts, row_start = [], [], 0
+        for prefix, extend, seq in zip(prefix_cpu, extend_cpu, seq_cpu):
+            assert extend % block_size == 0, (
+                f"block-causal prefill extend {extend} is not a whole number of blocks"
+            )
+            for j in range(extend // block_size):
+                block_kv_lens.append(prefix + (j + 1) * block_size)
+                block_row_starts.append(row_start)
+            row_start += seq
+        num_blocks = len(block_kv_lens)
+        lens_cpu = torch.tensor(block_kv_lens, dtype=torch.int64)
+        block_indptr_cpu = torch.zeros(num_blocks + 1, dtype=torch.int64)
+        block_indptr_cpu[1:] = torch.cumsum(lens_cpu, dim=0)
+        total = int(block_indptr_cpu[-1])
+        # Each block's KV ids are a prefix of its request's packed row: gather them by offset.
+        shift = torch.tensor(block_row_starts, dtype=torch.int64) - block_indptr_cpu[:-1]
+        gather = torch.arange(total, dtype=torch.int64, device=device) + torch.repeat_interleave(
+            shift.to(device), lens_cpu.to(device), output_size=total
+        )
+        block_kv_indices = kv_indices[gather]
+        qo_indptr = torch.arange(
+            0,
+            (num_blocks + 1) * block_size,
+            block_size,
+            dtype=torch.int32,
+            device=device,
+        )
+        prefill_wrapper.begin_forward(
+            qo_indptr,
+            block_indptr_cpu.to(dtype=torch.int32).to(device),
+            block_kv_indices,
+            torch.ones(num_blocks, dtype=torch.int32, device=device),
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            1,
+            q_data_type=self.q_data_type,
+            kv_data_type=self.data_type,
+            non_blocking=True,
         )
 
     def update_sliding_window(

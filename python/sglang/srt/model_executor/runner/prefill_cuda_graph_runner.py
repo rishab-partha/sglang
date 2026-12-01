@@ -1536,6 +1536,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # A block-causal dLLM context pass plans one attention segment per block; no captured shape covers it.
+        if forward_batch.dllm_block_causal:
+            return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (

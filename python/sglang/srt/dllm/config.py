@@ -33,6 +33,11 @@ class DllmConfig:
         self.refresh_resolved_blocks = refresh_resolved_blocks
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
+        # Block-aligned path only: a prefill-phase pass encodes all its committed whole blocks at once as an EXTEND
+        # batch with block-causal attention, instead of one DLLM_EXTEND pass per block.
+        self.block_causal_prefill = bool(
+            (algorithm_config or {}).get("block_causal_prefill", False)
+        ) and not requires_separate_context_encoding
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls

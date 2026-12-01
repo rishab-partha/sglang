@@ -798,7 +798,14 @@ class PrefillAdder:
         """ddserve denoise server, block-aligned path: a prefill-phase request that is sent out takes all of its
         committed whole blocks in one pass (the job server encodes them); the pass token budget is the input budget."""
         self.dllm_multiblock_prefill = True
+        self._dllm_tokens_before_multiblock = self.rem_dllm_tokens
         self.rem_dllm_tokens = self.rem_input_tokens
+
+    def disable_dllm_multiblock_prefill(self):
+        """Undo enable_dllm_multiblock_prefill when its prefill pass formed no batch (nothing was charged)."""
+        assert not self.can_run_list
+        self.dllm_multiblock_prefill = False
+        self.rem_dllm_tokens = self._dllm_tokens_before_multiblock
 
     def _dllm_multiblock_len(self, req: Req, prefix_len: int):
         """Extend length up to the last whole committed block, or None when multiblock prefill does not apply."""

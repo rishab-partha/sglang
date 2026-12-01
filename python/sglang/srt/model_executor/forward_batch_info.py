@@ -585,6 +585,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Position information
     positions: torch.Tensor = None
     dllm_is_causal: bool = False
+    # block_causal_prefill: an EXTEND pass over whole committed blocks, attended block-causally (eager only).
+    dllm_block_causal: bool = False
     # dLLM committed positions are immutable, including literal mask-token IDs.
     # None when no request in the batch has a literal mask ID.
     dllm_prompt_mask: Optional[torch.Tensor] = None
@@ -1130,6 +1132,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 model_runner.lora_manager.reset_lora_batch()
             return ret
 
+        if (
+            batch.dllm_config is not None
+            and batch.dllm_config.block_causal_prefill
+            and not ret.forward_mode.is_dllm_extend()
+        ):
+            ret.dllm_block_causal = True
         # A dLLM denoise pass rewrites a fixed-size block in place. Context
         # encoding uses the ordinary EXTEND position path below.
         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
