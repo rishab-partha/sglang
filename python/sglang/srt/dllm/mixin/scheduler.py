@@ -683,6 +683,16 @@ class SchedulerDllmMixin:
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        if (
+            forward_mode.is_extend()
+            and not forward_mode.is_dllm_extend()
+            and self.dllm_config.block_causal_prefill
+            and all(n == self.dllm_config.block_size for n in new_batch.extend_lens)
+        ):
+            # Every request extends exactly one block (refresh re-encodes, one-block prompt tails): the stock
+            # one-block DLLM_EXTEND pass is the same attention and replays the prefill CUDA graphs, whereas the
+            # block-causal path runs eagerly (measured on SDAR-8B, A100: refresh GPU time -41%).
+            forward_mode = ForwardMode.DLLM_EXTEND
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None
 
