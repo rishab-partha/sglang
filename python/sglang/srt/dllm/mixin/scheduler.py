@@ -239,8 +239,16 @@ class SchedulerDllmMixin:
             algo_states = result.dllm_algo_state
 
             self.token_to_kv_pool_allocator.free_group_begin()
+            # Before the outputs: a job whose tokens are all encoded pushes now, whether this pass encoded its last
+            # block or it was fully cached and got a denoise pass (whose output must not be taken).
+            block_jobs = (
+                self._ddserve_finish_block_jobs(batch)
+                if self.dllm_config.refresh_resolved_blocks and ddserve_role() == "hybrid" else ()
+            )
             for idx in range(batch.batch_size()):
                 req = batch.reqs[idx]
+                if block_jobs and any(req is j for j in block_jobs):
+                    continue
 
                 if not fdfo_mode:
                     next_token_ids = result.next_token_ids[idx].tolist()
@@ -327,8 +335,6 @@ class SchedulerDllmMixin:
                 if req.finished():
                     self.dllm_manager.denoise_sched.observe_finish(req)
 
-            if self.dllm_config.refresh_resolved_blocks and ddserve_role() == "hybrid":
-                self._ddserve_finish_block_jobs(batch)
             self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -362,7 +368,7 @@ class SchedulerDllmMixin:
             self._finish_dllm_request_if_needed(req)
         self.output_streamer.stream_output(jobs, False)
 
-    def _ddserve_finish_block_jobs(self: Scheduler, batch: ScheduleBatch) -> None:
+    def _ddserve_finish_block_jobs(self: Scheduler, batch: ScheduleBatch) -> list:
         """Hybrid role, block-aligned path: a peer's job (prompt or refresh) is done once its last committed block
         is encoded (job tokens end on a block boundary). Push its KV into the peer pool and retire it without
         denoising; the one output token is a placeholder (the peer takes no seed on this path)."""
@@ -372,7 +378,7 @@ class SchedulerDllmMixin:
             and not r.finished() and r.extend_end >= len(r.origin_input_ids)
         ]
         if not jobs:
-            return
+            return jobs
         from types import SimpleNamespace
 
         from sglang.srt.ddserve.kv_ipc import push_batch
@@ -383,7 +389,9 @@ class SchedulerDllmMixin:
             req.update_finish_state(new_accepted_len=1)
             if not req.finished():
                 req.finish_outside_step(FINISH_LENGTH(length=1))
+            req.dllm_incomplete_ids = array("q")
             self._finish_dllm_request_if_needed(req)
+        return jobs
 
     def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
         if (
