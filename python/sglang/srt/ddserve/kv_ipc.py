@@ -122,10 +122,19 @@ def push_batch(batch, allocator, req_to_token_pool):
     if not jobs:
         return
     k, v = _kv_buffers(allocator)
+    from sglang.srt.ddserve import kv_log
+
+    t0 = time.perf_counter() if kv_log.enabled() else None
     if P2P:
         _push_p2p(jobs, k, v)
     else:
         _push_staged(jobs, k, v)
+    if t0 is not None:
+        dt = time.perf_counter() - t0  # both push paths synchronize before returning
+        bpt = kv_log.bytes_per_token(k, v)
+        for peer, (src_parts, dst_slots) in jobs.items():
+            kv_log.record({"side": "H", "peer": peer, "jobs": len(src_parts), "tokens": len(dst_slots),
+                           "bytes": len(dst_slots) * bpt, "push_s": dt, "p2p": P2P, "peers_in_pass": len(jobs)})
 
 
 def _push_staged(jobs, k, v):

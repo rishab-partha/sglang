@@ -64,6 +64,10 @@ class RemotePhases:
         self.refresh_inflight = 0  # scheduler thread only
         self.prompt_tokens_inflight = 0  # scheduler thread only
         export_pool(allocator, self.name)
+        from sglang.srt.ddserve import kv_ipc, kv_log
+
+        self._kv_log = kv_log if kv_log.enabled() else None
+        self._kv_bpt = kv_log.bytes_per_token(*kv_ipc._kv_buffers(allocator)) if self._kv_log else 0
         logger.info(f"ddserve denoise server {self.name}: prompt={self.prompt_url} "
                     f"refresh={self.refresh_url} warm={self.warm_url}")
 
@@ -169,7 +173,12 @@ class RemotePhases:
         r.raise_for_status()
         return r.json()
 
-    def _finish(self, req, job, seed, err, dt):
+    def _finish(self, req, job, seed, err, dt, batch_n=1):
+        if self._kv_log is not None:
+            n = len(job["slots"])
+            self._kv_log.record({"side": "D", "name": self.name, "kind": job["kind"], "rid": req.rid,
+                                 "start": job["start"], "end": job["start"] + n, "tokens": n,
+                                 "bytes": n * self._kv_bpt, "rtt_s": dt, "batch_n": batch_n, "ok": err is None})
         if err is None:
             self.stats[job["kind"]] += 1
             self.stats["remote_s"] += dt
@@ -196,7 +205,7 @@ class RemotePhases:
             outs = self._post(url, {"input_ids": [job["tokens"] for _, job in items], "sampling_params": sp})
             dt = time.perf_counter() - t0
             for (req, job), out in zip(items, outs):
-                self._finish(req, job, int(out["output_ids"][0]), None, dt)
+                self._finish(req, job, int(out["output_ids"][0]), None, dt, len(items))
         except Exception as e:  # noqa: BLE001
             for req, job in items:
                 self._finish(req, job, None, e, 0.0)
