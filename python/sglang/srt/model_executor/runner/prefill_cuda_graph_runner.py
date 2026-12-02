@@ -1536,8 +1536,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
-        # A block-causal dLLM context pass plans one attention segment per block; no captured shape covers it.
-        if forward_batch.dllm_block_causal:
+        # A block-causal dLLM context pass plans one attention segment per block at replay time. Only the breakable
+        # backend with per-forward attention metadata replans from the live batch; captured metadata cannot hold it.
+        if forward_batch.dllm_block_causal and not (
+            self.prefill_backend_name == Backend.BREAKABLE and not self.use_captured_attn_metadata
+        ):
             return False
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
@@ -2166,6 +2169,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 or forward_batch.return_pooled_hidden_states
             ),
             max_seq_len_override=self.max_context_size,
+            dllm_block_causal=forward_batch.dllm_block_causal,
         )
         forward_batch.iteration_ids.bind_replay(
             static_forward_batch,

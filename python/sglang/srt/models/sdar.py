@@ -172,6 +172,10 @@ class SDARAttention(nn.Module):
         )
         self.alt_stream = alt_stream
 
+    def _fused_kv_write(self, forward_batch: ForwardBatch) -> bool:
+        # Under torch.compile the rotary op runs forward_native, which cannot write the KV cache; attention writes it.
+        return enable_fused_set_kv_buffer(forward_batch) and not self.rotary_emb.is_torch_compile
+
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -193,7 +197,7 @@ class SDARAttention(nn.Module):
                     layer=self.attn,
                     forward_batch=forward_batch,
                 )
-                if enable_fused_set_kv_buffer(forward_batch)
+                if self._fused_kv_write(forward_batch)
                 else None
             ),
         )
@@ -228,7 +232,7 @@ class SDARAttention(nn.Module):
                     layer=self.attn,
                     forward_batch=forward_batch,
                 )
-                if enable_fused_set_kv_buffer(forward_batch)
+                if self._fused_kv_write(forward_batch)
                 else None
             ),
         )
@@ -242,7 +246,7 @@ class SDARAttention(nn.Module):
             k,
             v,
             forward_batch,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
+            save_kv_cache=not self._fused_kv_write(forward_batch),
         )
         out, _ = self.o_proj(context_layer)
         return out
